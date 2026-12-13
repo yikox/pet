@@ -9,6 +9,7 @@ enum MessageRequest: Codable {
     case dismiss(id: String)
     case connectDSH
     case codex(CodexEvent)
+    case antigravity(AntigravityEvent)
 
     var rejection: MessageRejection? {
         switch self {
@@ -21,6 +22,8 @@ enum MessageRequest: Codable {
         case let .dismiss(id):
             return Self.validateID(id)
         case let .codex(event):
+            return event.valid ? nil : .malformed
+        case let .antigravity(event):
             return event.valid ? nil : .malformed
         case .connectDSH:
             return nil

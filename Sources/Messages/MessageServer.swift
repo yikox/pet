@@ -96,6 +96,8 @@ final class MessageServer {
             center.dismiss(id: id)
         case let .codex(event):
             sessions.codex.receive(event)
+        case let .antigravity(event):
+            sessions.antigravity.receive(event)
         case .connectDSH:
             return .rejected(.malformed) // Stream upgrades are handled before one-shot requests.
         }

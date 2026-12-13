@@ -39,18 +39,7 @@ private struct HookInput: Decodable {
 
 enum CodexHook {
     static func forward() {
-        // Drain oversized stdin without retaining it. Return no stdout, stderr,
-        // prompt changes, or approval decision, even if the pet isn't running.
-        let limit = 4 * 1024 * 1024
-        var data = Data()
-        var oversized = false
-        do {
-            while let part = try FileHandle.standardInput.read(upToCount: 64 * 1024), !part.isEmpty {
-                if data.count + part.count > limit { oversized = true }
-                if !oversized { data.append(part) }
-            }
-            guard !oversized, let event = try JSONDecoder().decode(HookInput.self, from: data).event else { return }
-            try LocalMessageTransport.sendRequest(.codex(event), timeout: .milliseconds(150))
-        } catch { return }
+        guard let event = readHook(HookInput.self)?.event else { return }
+        try? LocalMessageTransport.sendRequest(.codex(event), timeout: .milliseconds(150))
     }
 }

@@ -56,7 +56,25 @@ private func parse(_ arguments: [String]) throws -> MessageRequest {
     }
 }
 
+// Drain even oversized hooks so the host can finish writing. Never echo the payload.
+func readHook<Input: Decodable>(_ type: Input.Type) -> Input? {
+    var data = Data()
+    var oversized = false
+    do {
+        while let part = try FileHandle.standardInput.read(upToCount: 64 * 1024), !part.isEmpty {
+            if data.count + part.count > 4 * 1024 * 1024 { oversized = true }
+            if !oversized { data.append(part) }
+        }
+        guard !oversized else { return nil }
+        return try JSONDecoder().decode(type, from: data)
+    } catch { return nil }
+}
+
 private func run(_ arguments: [String]) -> Int32 {
+    if arguments == ["antigravity-hook"] {
+        AntigravityHook.forward()
+        return 0
+    }
     if arguments == ["codex-hook"] {
         CodexHook.forward()
         return 0 // A missing desktop pet must never affect the Codex turn.

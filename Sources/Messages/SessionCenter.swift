@@ -4,13 +4,15 @@ enum SessionPhase: String, Codable, CaseIterable {
     case approval, question, running, ended
 }
 
-enum SessionSource: String, Hashable {
-    case dsh, codex
+enum SessionSource: String, Hashable, CaseIterable {
+    // Declaration order breaks ties between sessions in the same phase.
+    case dsh, codex, antigravity
 
     var displayName: String {
         switch self {
         case .dsh: "DSH"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         }
     }
 }
@@ -78,17 +80,19 @@ final class SessionCenter {
     private let center: MessageCenter
     private var mutedDSH: Set<UUID> = []
     private var pendingDSH: (request: UUID, row: AgentSession)?
-    private var pendingCodex: UUID?
+    private var pendingDesktopOpens: [SessionSource: UUID] = [:]
     private var dshTimeout: Task<Void, Never>?
     private(set) var sessions: [AgentSession] = []
     private(set) var connected = false
     private(set) var openingKeys: Set<SessionKey> = []
-    lazy var codex = CodexSessions { [weak self] rows in self?.receiveCodex(rows) }
+    lazy var codex = CodexSessions { [weak self] rows in self?.replace(.codex, with: rows) }
+    lazy var antigravity = AntigravitySessions { [weak self] rows in self?.replace(.antigravity, with: rows) }
     var onChange: (() -> Void)?
     var onOpened: ((SessionSource) -> Void)?
     var onOpenFailed: ((SessionSource) -> Void)?
     var send: ((SessionOpen) -> Void)?
     var openCodex: ((URL, @escaping (Bool) -> Void) -> Void)?
+    var openAntigravity: ((@escaping (Bool) -> Void) -> Void)?
 
     init(center: MessageCenter) { self.center = center }
 
@@ -102,13 +106,10 @@ final class SessionCenter {
         replace(.dsh, with: snapshot.sessions.map(\.agentSession), notify: reconnecting)
     }
 
-    func receiveCodex(_ rows: [AgentSession]) {
-        replace(.codex, with: rows.filter { $0.source == .codex })
-    }
-
     private func replace(_ source: SessionSource, with rows: [AgentSession], notify: Bool = false) {
-        let other = sessions.filter { $0.source != source }
-        let merged = source == .dsh ? rows + other : other + rows
+        var bySource = Dictionary(grouping: sessions, by: \.source)
+        bySource[source] = rows.filter { $0.source == source }
+        let merged = SessionSource.allCases.flatMap { bySource[$0, default: []] }
         let next = SessionPhase.allCases.flatMap { phase in merged.filter { $0.phase == phase } }
         guard next != sessions || notify else { return }
         let previous = sessions.filter { $0.source == source && $0.phase != .running }
@@ -119,7 +120,7 @@ final class SessionCenter {
             center.dismiss(id: old.messageID)
         }
         // Dismissing or expiring a bubble leaves the row in the list. Metadata
-        // refreshes and updates from the other source must not revive it.
+        // refreshes and updates from other sources must not revive it.
         let showing = Set(center.messages.map(\.id))
         let existing = Set(previous.map(\.messageID))
         for row in reminders {
@@ -153,7 +154,8 @@ final class SessionCenter {
         }
         switch current.source {
         case .dsh: openDSH(current)
-        case .codex: openCodexThread(current)
+        case .codex: openDesktop(current, using: codexLauncher(for: current.id))
+        case .antigravity: openDesktop(current, using: openAntigravity)
         }
     }
 
@@ -188,25 +190,32 @@ final class SessionCenter {
         onOpened?(.dsh)
     }
 
-    private func openCodexThread(_ row: AgentSession) {
-        guard pendingCodex == nil else { return }
-        guard let openCodex, CodexEvent.isValidSessionID(row.id),
-              let url = URL(string: "codex://threads/\(row.id)") else {
-            onOpenFailed?(.codex)
-            return
-        }
+    private func codexLauncher(for id: String) -> ((@escaping (Bool) -> Void) -> Void)? {
+        guard let openCodex, CodexEvent.isValidSessionID(id),
+              let url = URL(string: "codex://threads/\(id)") else { return nil }
+        return { openCodex(url, $0) }
+    }
+
+    private func openDesktop(_ row: AgentSession, using launch: ((@escaping (Bool) -> Void) -> Void)?) {
+        let source = row.source
+        guard pendingDesktopOpens[source] == nil else { return }
+        guard let launch else { onOpenFailed?(source); return }
         let request = UUID()
-        pendingCodex = request
+        pendingDesktopOpens[source] = request
         setOpening(row.key, true)
-        openCodex(url) { [weak self] opened in
-            guard let self, self.pendingCodex == request else { return }
-            self.pendingCodex = nil
+        launch { [weak self] opened in
+            guard let self, self.pendingDesktopOpens[source] == request else { return }
+            self.pendingDesktopOpens[source] = nil
             self.setOpening(row.key, false)
-            guard opened else { self.onOpenFailed?(.codex); return }
-            // Only acknowledge the event the user clicked, not a new turn in the same thread.
+            guard opened else { self.onOpenFailed?(source); return }
+            // Only acknowledge the event the user clicked, not a newer event in the same session.
             self.center.dismiss(id: row.messageID)
-            self.codex.opened(id: row.id, event: row.event)
-            self.onOpened?(.codex)
+            switch source {
+            case .codex: self.codex.opened(id: row.id, event: row.event)
+            case .antigravity: self.antigravity.opened(id: row.id, event: row.event)
+            case .dsh: break
+            }
+            self.onOpened?(source)
         }
     }
 

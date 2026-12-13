@@ -69,6 +69,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     private enum Side { case left, right, above, below }
     private static let scales = [75, 100, 125, 150]
     private static let cardSizeKey = "Pet.cardSize"
+    private static let antigravityID = "com.google.antigravity"
     private static let displayNumber = NSDeviceDescriptionKey("NSScreenNumber")
     private let defaults = UserDefaults.standard
     private let center: MessageCenter
@@ -139,11 +140,15 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         bubble.open = { [weak sessions] row in sessions?.open(row) }
         list.open = bubble.open
         list.dismiss = { [weak self] in self?.setSessionsShown(false) }
-        sessions.openCodex = Self.openCodex
+        sessions.openCodex = { Self.openDesktopApp("com.openai.codex", link: $0, completion: $1) }
+        sessions.openAntigravity = { Self.openDesktopApp(Self.antigravityID, completion: $0) }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appExited(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil
+        )
         sessions.onOpened = { [weak self] source in
             switch source {
             case .dsh: self?.raiseHarness()
-            case .codex: self?.setSessionsShown(false)
+            case .codex, .antigravity: self?.setSessionsShown(false)
             }
         }
         sessions.onOpenFailed = { [weak self] source in self?.navigationFailed(for: source) }
@@ -203,6 +208,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         _ = add("使用内置形象", #selector(useDefaultAvatar))
         menu.addItem(.separator())
         _ = add("Codex 会话提醒…", #selector(manageCodex))
+        _ = add("Antigravity 会话提醒…", #selector(manageAntigravity))
         _ = add("预览等待提醒", #selector(showExample))
         _ = add("退出 Pet", #selector(quit), key: "q")
         status.menu = menu
@@ -269,6 +275,9 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     @objc private func useDefaultAvatar() { avatar.useDefaultAvatar() }
     @objc private func manageCodex() {
         if CodexHookSettings.manage() { sessions.codex.clear() }
+    }
+    @objc private func manageAntigravity() {
+        if AntigravityPluginSettings.manage() { sessions.antigravity.clear() }
     }
     @objc private func showExample() {
         setShown(true)
@@ -402,20 +411,31 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         }
     }
 
-    private static func openCodex(_ link: URL, completion: @escaping (Bool) -> Void) {
-        let bundleID = "com.openai.codex"
-        let workspace = NSWorkspace.shared
+    @objc private func appExited(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == Self.antigravityID else { return }
+        sessions.antigravity.clear()
+    }
+
+    private static func openDesktopApp(_ bundleID: String, link: URL? = nil, completion: @escaping (Bool) -> Void) {
         // Resolve the installed bundle, not the default handler or only running clients.
+        let workspace = NSWorkspace.shared
         guard let bundleURL = workspace.urlForApplication(withBundleIdentifier: bundleID),
               bundleURL.isFileURL, Bundle(url: bundleURL)?.bundleIdentifier == bundleID else {
             completion(false)
             return
         }
         let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
         configuration.promptsUserIfNeeded = false
-        workspace.open([link], withApplicationAt: bundleURL, configuration: configuration) { application, error in
+        let finish: @Sendable (NSRunningApplication?, Error?) -> Void = { application, error in
             let opened = error == nil && application?.bundleIdentifier == bundleID
             Task { @MainActor in completion(opened) }
+        }
+        if let link {
+            workspace.open([link], withApplicationAt: bundleURL, configuration: configuration, completionHandler: finish)
+        } else {
+            workspace.openApplication(at: bundleURL, configuration: configuration, completionHandler: finish)
         }
     }
 
@@ -424,6 +444,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         let text = switch source {
         case .dsh: "未能打开 DSH 会话。请确认 DSH 已连接，再点桌宠重试。"
         case .codex: "未能打开 Codex 会话。请确认已安装 Codex 桌面应用，再点桌宠重试。"
+        case .antigravity: "未能打开 Antigravity 桌面应用。请确认已安装 Antigravity，再点桌宠重试。"
         }
         center.upsert(id: id, kind: .info, source: source.displayName, text: text)
         selectedID = id

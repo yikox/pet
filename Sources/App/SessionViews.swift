@@ -1,5 +1,11 @@
 import AppKit
 
+enum AntigravityOpenAction {
+    static let title = "打开应用 ↗"
+    static let label = "打开 Antigravity 桌面应用"
+    static let help = "仅打开 Antigravity 桌面应用，不定位到此会话。"
+}
+
 extension SessionPhase {
     var badge: (title: String, symbol: String, color: NSColor) {
         switch self {
@@ -276,6 +282,7 @@ private final class SessionRow: CardButton {
     private let workspace = NSTextField(labelWithString: "")
     private let name = NSTextField(labelWithString: "")
     private let arrow = NSImageView()
+    private let appAction = NSTextField(labelWithString: AntigravityOpenAction.title)
     private var color = NSColor.clear
     private(set) var session: AgentSession?
     var cardSize = CardSize.compact
@@ -295,7 +302,11 @@ private final class SessionRow: CardButton {
         arrow.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: "打开会话")?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         arrow.contentTintColor = BubblePalette.blueInk
-        [phase, workspace, name, arrow].forEach(addSubview)
+        appAction.font = .systemFont(ofSize: 11, weight: .medium)
+        appAction.textColor = BubblePalette.blueInk
+        appAction.sizeToFit()
+        appAction.setAccessibilityElement(false)
+        [phase, workspace, name, arrow, appAction].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -307,8 +318,15 @@ private final class SessionRow: CardButton {
         phase.textColor = session.phase.badge.color
         workspace.stringValue = session.contextLabel
         name.stringValue = session.title
-        toolTip = "\(workspace.stringValue) · \(session.title)"
-        setAccessibilityLabel("\(phase.stringValue)，\(workspace.stringValue)，\(session.title)，打开会话")
+        let appOnly = session.source == .antigravity
+        arrow.isHidden = appOnly
+        appAction.isHidden = !appOnly
+        let summary = "\(workspace.stringValue) · \(session.title)"
+        let help = appOnly ? AntigravityOpenAction.help : nil
+        toolTip = help.map { "\(summary)\n\($0)" } ?? summary
+        let action = appOnly ? AntigravityOpenAction.label : "打开会话"
+        setAccessibilityLabel("\(phase.stringValue)，\(workspace.stringValue)，\(session.title)，\(action)")
+        setAccessibilityHelp(help)
         needsLayout = true
         needsDisplay = true
     }
@@ -322,10 +340,13 @@ private final class SessionRow: CardButton {
         phase.sizeToFit()
         phase.setFrameOrigin(NSPoint(x: inset + 11, y: top))
         arrow.frame = NSRect(x: bounds.width - inset - 19, y: bounds.midY - 9, width: 18, height: 18)
-        let textRight = arrow.frame.minX - 7
+        appAction.setFrameOrigin(NSPoint(x: bounds.width - inset - appAction.frame.width,
+                                         y: cardSize.rowTitleY + floor((19 - appAction.frame.height) / 2)))
         let workspaceX = phase.frame.maxX + inset
-        workspace.frame = NSRect(x: workspaceX, y: top, width: max(1, textRight - workspaceX), height: 16)
-        name.frame = NSRect(x: inset, y: cardSize.rowTitleY, width: max(1, textRight - inset), height: 19)
+        let workspaceRight = arrow.isHidden ? bounds.width - inset : arrow.frame.minX - 7
+        let titleRight = (appAction.isHidden ? arrow.frame.minX : appAction.frame.minX) - 7
+        workspace.frame = NSRect(x: workspaceX, y: top, width: max(1, workspaceRight - workspaceX), height: 16)
+        name.frame = NSRect(x: inset, y: cardSize.rowTitleY, width: max(1, titleRight - inset), height: 19)
     }
 
     override func draw(_ dirtyRect: NSRect) {

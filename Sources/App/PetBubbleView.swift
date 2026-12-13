@@ -296,10 +296,18 @@ final class PetBubbleView: NSView {
         // keep the target inside the document so the scroller and wheel still work.
         if let session = message?.session {
             let opening = openingKeys.contains(session.key)
-            jump.setLabel(opening ? "正在打开…" : "打开会话 ↗")
-            let label = "\(opening ? "正在打开" : "打开会话")：\(session.contextLabel)"
-            jump.toolTip = label
+            let appOnly = session.source == .antigravity
+            let title = appOnly ? AntigravityOpenAction.title : "打开会话 ↗"
+            jump.setLabel(opening ? "正在打开…" : title)
+            let label = appOnly
+                ? (opening ? "正在打开 Antigravity 桌面应用" : AntigravityOpenAction.label)
+                : "\(opening ? "正在打开" : "打开会话")：\(session.contextLabel)"
+            let help = appOnly ? AntigravityOpenAction.help : nil
+            jump.toolTip = help ?? label
             jump.setAccessibilityLabel(label)
+            jump.setAccessibilityHelp(help)
+            bodyLink.setLabel(appOnly ? AntigravityOpenAction.label : "打开会话")
+            bodyLink.toolTip = help
             let host: NSView = showReader ? readingText : self
             if bodyLink.superview !== host {
                 bodyLink.removeFromSuperview()
