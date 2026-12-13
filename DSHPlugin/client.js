@@ -129,7 +129,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['connection', 'sessions', 'workspaces', 'uiSession', 'uiWorkspace'],
+      inject: ['connection', 'sessions', 'workspaces', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace'],
       apply(ctx) {
         // An ordinary web tab must never compete with the desktop window for clicks.
         if (location.protocol !== 'dsh-app:' || location.hostname !== 'app') return

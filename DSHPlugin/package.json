@@ -1,6 +1,6 @@
 {
   "name": "@local/whale-pet",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local session notifications and navigation for Pet on macOS",
   "private": true,
   "type": "module",
@@ -16,7 +16,11 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-session", "@deepseek-ai/dsh-client-ui-workspace"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
     }
   }
 }
