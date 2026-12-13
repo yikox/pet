@@ -47,7 +47,7 @@ enum CardSize: String, CaseIterable {
 }
 
 @MainActor
-final class PetBubbleView: NSView {
+final class PetBubbleView: DraggableCardView {
     private static let font = NSFont.systemFont(ofSize: 13)
     private static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: font)) + 2
 
@@ -71,6 +71,7 @@ final class PetBubbleView: NSView {
     private let count = NSTextField(labelWithString: "")
     private let timestamp = NSTextField(labelWithString: "")
     private var cardFrame = NSRect.zero
+    private var cardCenter = NSPoint.zero
     private var pointer: NSBezierPath?
     private let icon = NSImageView()
     private let preview = NSTextField(wrappingLabelWithString: "")
@@ -93,13 +94,12 @@ final class PetBubbleView: NSView {
     private var stackDepth: Int { max(0, min(2, total - 1)) }
     private var stackHeight: CGFloat { CGFloat(stackDepth * 4) }
 
-    override var isFlipped: Bool { true }
-
     init() {
         let size = CardSize.compact
         super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.minimumHeight))
         setAccessibilityRole(.group)
         setAccessibilityLabel("Pet 提醒")
+        setAccessibilityHelp("拖动提醒顶部可调整位置")
 
         source.font = .systemFont(ofSize: 13, weight: .semibold)
         source.textColor = BubblePalette.ink
@@ -155,6 +155,11 @@ final class PetBubbleView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(_ value: PetMessage, position: Int, total: Int) {
+        // A new session event replaces the reminder; a late title for the same event does not.
+        if message?.id != value.id || message?.session?.key != value.session?.key
+            || message?.session?.event != value.session?.event || (value.session == nil && message != value) {
+            cancelMove()
+        }
         if message?.id != value.id {
             expanded = false
             resetScroll = true
@@ -220,34 +225,61 @@ final class PetBubbleView: NSView {
     // Only the little speech tail extends into the gap between the two windows.
     func panelFrame(for card: NSRect, pointingAt pet: NSRect) -> NSRect {
         let reach: CGFloat = 10
+        let across: CGFloat = pet.midX >= card.midX ? 1 : -1
+        let down: CGFloat = pet.midY <= card.midY ? 1 : -1
+        let gapX = across > 0 ? pet.minX - card.maxX : card.minX - pet.maxX
+        let gapY = down > 0 ? card.minY - pet.maxY : pet.minY - card.maxY
+        // If both edges have room, prefer the edge that the center-to-center ray hits.
+        let horizontal = gapX >= reach && (gapY < reach
+            || abs(pet.midX - card.midX) * card.height >= abs(pet.midY - card.midY) * card.width)
+        let dx = horizontal ? across : 0
+        let dy = !horizontal && gapY >= reach ? down : 0
         var panel = card
-        var dx: CGFloat = 0, dy: CGFloat = 0
-        if pet.minX >= card.maxX + reach { dx = 1; panel.size.width += reach }
-        else if pet.maxX <= card.minX - reach { dx = -1; panel.origin.x -= reach; panel.size.width += reach }
-        else if pet.minY >= card.maxY + reach { dy = -1; panel.size.height += reach }
-        else if pet.maxY <= card.minY - reach { dy = 1; panel.origin.y -= reach; panel.size.height += reach }
+        if dx != 0 { panel.size.width += reach }
+        if dx < 0 { panel.origin.x -= reach }
+        if dy != 0 { panel.size.height += reach }
+        if dy > 0 { panel.origin.y -= reach }
 
         // Screen space has an upward y axis; this view's origin is at the top left.
         cardFrame = NSRect(x: card.minX - panel.minX, y: panel.maxY - card.maxY,
                            width: card.width, height: card.height - stackHeight)
+        cardCenter = NSPoint(x: card.midX - panel.minX, y: panel.maxY - card.midY)
         needsLayout = true
         needsDisplay = true
-        guard dx != 0 || dy != 0 else { pointer = nil; return panel }
+        guard !cardFrame.isEmpty, dx != 0 || dy != 0 else { pointer = nil; return panel }
+        let target = NSPoint(x: pet.midX - panel.minX, y: panel.maxY - pet.midY)
+        let inset = min(32, (horizontal ? cardFrame.height : cardFrame.width) / 2)
         let x = dx != 0 ? cardFrame.midX + dx * cardFrame.width / 2
-            : min(max(pet.midX - panel.minX, cardFrame.minX + 32), cardFrame.maxX - 32)
+             : min(max(target.x, cardFrame.minX + inset), cardFrame.maxX - inset)
         let y = dy != 0 ? cardFrame.midY + dy * cardFrame.height / 2
-            : min(max(panel.maxY - pet.midY, cardFrame.minY + 32), cardFrame.maxY - 32)
+             : min(max(target.y, cardFrame.minY + inset), cardFrame.maxY - inset)
         func point(_ length: CGFloat, _ offset: CGFloat) -> NSPoint {
             NSPoint(x: x + dx * length - dy * offset, y: y + dy * length + dx * offset)
         }
         let tip = reach - 1 + (dy > 0 ? stackHeight : 0)
+        let halfBase = min(12, inset / 2)
+        let along = (target.y - y) * dx - (target.x - x) * dy
+        let outward = (target.x - x) * dx + (target.y - y) * dy
+        let lean = min(max(tip * along / outward, -halfBase * 2 / 3), halfBase * 2 / 3)
         let tail = NSBezierPath()
-        tail.move(to: point(-1, -12))
-        tail.curve(to: point(tip, 0), controlPoint1: point(0, -6), controlPoint2: point(tip, -3))
-        tail.curve(to: point(-1, 12), controlPoint1: point(tip, 3), controlPoint2: point(0, 6))
+        tail.move(to: point(-1, -halfBase))
+        tail.curve(to: point(tip, lean), controlPoint1: point(0, -halfBase / 2),
+                   controlPoint2: point(tip, lean - halfBase / 4))
+        tail.curve(to: point(-1, halfBase), controlPoint1: point(tip, lean + halfBase / 4),
+                   controlPoint2: point(0, halfBase / 2))
         pointer = tail
         return panel
     }
+
+    override var headerFrame: NSRect {
+        guard message != nil else { return .zero }
+        return NSRect(x: cardFrame.minX, y: cardFrame.minY, width: cardFrame.width,
+                      height: min(cardFrame.height, cardSize.separatorY + 1))
+    }
+
+    override var headerCloseButton: NSView? { close }
+    override var solidCenter: NSPoint { cardCenter }
+    override func clickHeader() { openSession() }
 
     override func layout() {
         super.layout()
@@ -262,6 +294,7 @@ final class PetBubbleView: NSView {
         close.isHidden = !linked
         close.frame = NSRect(x: inset + width - size.closeSize, y: top + size.headerTop + 1,
                              width: size.closeSize, height: size.closeSize)
+        window?.invalidateCursorRects(for: self)
         let timeWidth = ceil(timestamp.intrinsicContentSize.width)
         let timeX = linked ? close.frame.minX - (size.headerGap - 2) - timeWidth : inset + width - timeWidth
         let textX = icon.frame.maxX + size.headerGap
@@ -292,7 +325,7 @@ final class PetBubbleView: NSView {
             preview.frame = bodyRect
         }
 
-        // Cover the collapsed card, below the actual controls. In the long reader
+        // Cover the collapsed card below the draggable header and actual controls. In the long reader
         // keep the target inside the document so the scroller and wheel still work.
         if let session = message?.session {
             let opening = openingKeys.contains(session.key)
@@ -314,7 +347,10 @@ final class PetBubbleView: NSView {
                 if showReader { host.addSubview(bodyLink) }
                 else { addSubview(bodyLink, positioned: .below, relativeTo: scroll) }
             }
-            bodyLink.frame = showReader ? host.bounds : cardFrame.insetBy(dx: 3, dy: 3)
+            let inner = cardFrame.insetBy(dx: 3, dy: 3)
+            let linkTop = max(inner.minY, headerFrame.maxY)
+            bodyLink.frame = showReader ? host.bounds : NSRect(x: inner.minX, y: linkTop, width: inner.width,
+                                                               height: max(0, inner.maxY - linkTop))
         } else {
             bodyLink.removeFromSuperview()
         }
@@ -366,6 +402,7 @@ final class PetBubbleView: NSView {
         pointer?.stroke()
         status.textColor?.withAlphaComponent(0.15).setFill()
         NSBezierPath(roundedRect: icon.frame, xRadius: 9, yRadius: 9).fill()
+        drawDragHandle()
         BubblePalette.rule.setFill()
         NSRect(x: front.minX + cardSize.inset, y: front.minY + cardSize.separatorY,
                width: max(0, front.width - 2 * cardSize.inset), height: 1).fill()

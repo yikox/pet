@@ -66,9 +66,11 @@ private final class PetDragView: NSView {
 
 @MainActor
 final class PetDesktop: NSObject, NSWindowDelegate {
-    private enum Side { case left, right, above, below }
     private static let scales = [75, 100, 125, 150]
     private static let cardSizeKey = "Pet.cardSize"
+    // Keep existing reminder preferences when sharing the position with the list.
+    private static let cardPositionKey = "Pet.bubblePosition"
+    private static let cardOffsetKey = "Pet.bubbleOffset"
     private static let antigravityID = "com.google.antigravity"
     private static let displayNumber = NSDeviceDescriptionKey("NSScreenNumber")
     private let defaults = UserDefaults.standard
@@ -84,10 +86,14 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     private let floatItem = NSMenuItem()
     private var scaleItems: [NSMenuItem] = []
     private let cardSizeMenu = NSMenu()
+    private let cardPositionMenu = NSMenu()
     private let petPanel: PetPanel
     private let cardPanel: PetPanel
     private var screen: NSScreen?
-    private var side: Side?
+    private var placement = CardPlacement()
+    private var cardPosition = CardPosition.automatic
+    private var cardOffset: NSPoint?
+    private var currentCard: DraggableCardView { showingSessions ? list : bubble }
     private var scale = 100
     private var floating = true
     private var shown = true
@@ -121,6 +127,12 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         if Self.scales.contains(savedScale) { scale = savedScale }
         let savedCardSize = defaults.string(forKey: Self.cardSizeKey).flatMap(CardSize.init(rawValue:))
         applyCardSize(savedCardSize ?? .compact)
+        if let offset = defaults.array(forKey: Self.cardOffsetKey) as? [Double],
+           offset.count == 2, offset.allSatisfy(\.isFinite) {
+            cardOffset = NSPoint(x: offset[0], y: offset[1])
+        }
+        if let mode = defaults.string(forKey: Self.cardPositionKey).flatMap(CardPosition.init(rawValue:)),
+           mode != .custom || cardOffset != nil { cardPosition = mode }
         floating = defaults.object(forKey: "Pet.floating") as? Bool ?? true
         petPanel.delegate = self
         cardPanel.delegate = self
@@ -137,6 +149,8 @@ final class PetDesktop: NSObject, NSWindowDelegate {
             center.dismiss(id: selectedID)
         }
         bubble.resized = { [weak self] in self?.positionCard() }
+        bubble.move = { [weak self] point, finished in self?.moveCard(to: point, finished: finished) }
+        list.move = bubble.move
         bubble.open = { [weak sessions] row in sessions?.open(row) }
         list.open = bubble.open
         list.dismiss = { [weak self] in self?.setSessionsShown(false) }
@@ -203,6 +217,16 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         }
         sizing.submenu = cardSizeMenu
         menu.addItem(sizing)
+
+        let location = NSMenuItem(title: "消息框位置", action: nil, keyEquivalent: "")
+        cardPositionMenu.autoenablesItems = false
+        for position in CardPosition.allCases {
+            let item = cardPositionMenu.addItem(withTitle: position.title, action: #selector(changeCardPosition(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = position.rawValue
+        }
+        location.submenu = cardPositionMenu
+        menu.addItem(location)
         menu.addItem(.separator())
         _ = add("选择 Live2D 模型…", #selector(chooseModel))
         _ = add("使用内置形象", #selector(useDefaultAvatar))
@@ -220,6 +244,14 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         floatItem.state = floating ? .on : .off
         scaleItems.forEach { $0.state = $0.tag == scale ? .on : .off }
         cardSizeMenu.items.forEach { $0.state = ($0.representedObject as? String) == bubble.cardSize.rawValue ? .on : .off }
+        for item in cardPositionMenu.items {
+            let mode = item.representedObject as? String
+            item.state = mode == cardPosition.rawValue ? .on : .off
+            if mode == CardPosition.custom.rawValue {
+                item.isEnabled = cardOffset != nil
+                item.title = cardOffset == nil ? "自定义（拖动后）" : "自定义"
+            }
+        }
     }
 
     @objc private func toggleShown() { setShown(!shown) }
@@ -266,6 +298,34 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     private func applyCardSize(_ size: CardSize) {
         bubble.cardSize = size
         list.cardSize = size
+    }
+
+    @objc private func changeCardPosition(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let mode = CardPosition(rawValue: raw),
+              mode != .custom || cardOffset != nil else { return }
+        currentCard.cancelMove()
+        setCardPosition(mode)
+        positionCard()
+        reportVisibleMessage()
+    }
+
+    private func setCardPosition(_ mode: CardPosition) {
+        cardPosition = mode
+        defaults.set(mode.rawValue, forKey: Self.cardPositionKey)
+        updateMenu()
+    }
+
+    private func moveCard(to point: NSPoint, finished: Bool) {
+        guard cardShown else { return }
+        // Pause the visible lifetime of short-lived notifications during a drag.
+        reportVisibleMessage()
+        guard let frame = positionCard(dragCenter: point) else { return }
+        guard finished else { return }
+        // Save the visible card center, not the panel origin: its tail can flip sides.
+        let offset = NSPoint(x: frame.midX - petPanel.frame.midX, y: frame.midY - petPanel.frame.midY)
+        cardOffset = offset
+        defaults.set([Double(offset.x), Double(offset.y)], forKey: Self.cardOffsetKey)
+        setCardPosition(.custom)
     }
 
     @objc private func chooseModel() {
@@ -344,47 +404,20 @@ final class PetDesktop: NSObject, NSWindowDelegate {
                                  width: size, height: size), display: true)
     }
 
-    private func positionCard() {
-        guard let screen, shown, showingSessions || selectedID != nil else { return }
+    @discardableResult
+    private func positionCard(dragCenter: NSPoint? = nil) -> NSRect? {
+        guard let screen, shown, showingSessions || selectedID != nil else { return nil }
         let bounds = visibleBounds(screen)
         let pet = petPanel.frame
-        let gap: CGFloat = 12
-        let left = pet.minX - bounds.minX - gap
-        let right = bounds.maxX - pet.maxX - gap
-        let above = bounds.maxY - pet.maxY - gap
-        let below = pet.minY - bounds.minY - gap
-        let cardSize = bubble.cardSize
-        let fullWidth = min(cardSize.width, bounds.width)
-        var width = fullWidth
-        var height = bounds.height
-        let chosen: Side
-        if max(left, right) >= fullWidth {
-            if side == .left, left >= fullWidth { chosen = .left }
-            else if side == .right, right >= fullWidth { chosen = .right }
-            else { chosen = right >= left ? .right : .left }
-        } else if max(above, below) >= cardSize.minimumHeight {
-            chosen = above >= below ? .above : .below
-            height = max(above, below)
-        } else {
-            chosen = right >= left ? .right : .left
-            width = max(min(fullWidth, CardSize.minimumWidth), left, right)
-        }
-        side = chosen
-        let limit = NSSize(width: width, height: height)
-        let size = showingSessions ? list.size(fitting: limit) : bubble.size(fitting: limit)
-        let x: CGFloat
-        let y: CGFloat
-        switch chosen {
-        case .left:  (x, y) = (pet.minX - gap - size.width, pet.midY - size.height / 2)
-        case .right: (x, y) = (pet.maxX + gap, pet.midY - size.height / 2)
-        case .above: (x, y) = (pet.midX - size.width / 2, pet.maxY + gap)
-        case .below: (x, y) = (pet.midX - size.width / 2, pet.minY - gap - size.height)
-        }
-        let frame = NSRect(x: min(max(x, bounds.minX), bounds.maxX - size.width),
-                           y: min(max(y, bounds.minY), bounds.maxY - size.height),
-                           width: size.width, height: size.height)
+        // Incoming messages can relayout either card while the title is being dragged.
+        let dragging = dragCenter ?? currentCard.dragCenter
+        let target = dragging ?? cardOffset.map { NSPoint(x: pet.midX + $0.x, y: pet.midY + $0.y) }
+        let frame = placement.frame(near: pet, in: bounds, size: bubble.cardSize,
+                                    position: dragging == nil ? cardPosition : .custom, target: target,
+                                    measure: showingSessions ? list.size(fitting:) : bubble.size(fitting:))
         let panelFrame = showingSessions ? frame : bubble.panelFrame(for: frame, pointingAt: pet)
         if cardPanel.frame != panelFrame { cardPanel.setFrame(panelFrame, display: true) }
+        return frame
     }
 
     private func setSessionsShown(_ value: Bool) {
@@ -516,13 +549,13 @@ final class PetDesktop: NSObject, NSWindowDelegate {
             }
             bubble.update(messages[index], position: index + 1, total: messages.count)
         }
-        let content: NSView = showingSessions ? list : bubble
-        if cardPanel.contentView !== content { cardPanel.contentView = content }
+        if cardPanel.contentView !== currentCard { cardPanel.contentView = currentCard }
         positionCard()
         setCardShown(true)
     }
 
     private func setCardShown(_ value: Bool, immediately: Bool = false) {
+        if !value { (cardPanel.contentView as? DraggableCardView)?.cancelMove() }
         guard cardShown != value || (immediately && cardPanel.isVisible) else {
             reportVisibleMessage()
             return
@@ -578,7 +611,8 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     }
 
     private func reportVisibleMessage() {
-        let visible = !showingSessions && cardReady && cardPanel.isVisible && cardPanel.occlusionState.contains(.visible)
+        let visible = !showingSessions && bubble.dragCenter == nil && cardReady && cardPanel.isVisible
+            && cardPanel.occlusionState.contains(.visible)
         let id = visible ? selectedID : nil
         guard reportedID != id else { return }
         reportedID = id

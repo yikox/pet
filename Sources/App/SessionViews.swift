@@ -111,7 +111,7 @@ final class SessionBadgeView: NSView {
 }
 
 @MainActor
-final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+final class SessionListView: DraggableCardView, NSTableViewDataSource, NSTableViewDelegate {
     private static let identifier = NSUserInterfaceItemIdentifier("session")
     private let title = NSTextField(labelWithString: "Agent 会话")
     private let count = NSTextField(labelWithString: "")
@@ -146,13 +146,19 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     var open: ((AgentSession) -> Void)?
     var dismiss: (() -> Void)?
 
-    override var isFlipped: Bool { true }
+    private var separatorY: CGFloat { bounds.minY + cardSize.separatorY - 2 }
+    override var headerFrame: NSRect {
+        NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width,
+               height: min(bounds.height, separatorY + 1 - bounds.minY))
+    }
+    override var headerCloseButton: NSView? { close }
 
     init() {
         let size = CardSize.compact
         super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.minimumHeight))
         setAccessibilityRole(.group)
         setAccessibilityLabel("Agent 会话")
+        setAccessibilityHelp("拖动会话列表顶部可调整位置")
         title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.textColor = BubblePalette.ink
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -230,6 +236,7 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         let size = cardSize
         close.frame = NSRect(x: bounds.width - size.inset - size.closeSize, y: size.headerTop,
                              width: size.closeSize, height: size.closeSize)
+        window?.invalidateCursorRects(for: self)
         count.stringValue = bounds.width < 270 ? String(sessions.count) : "\(sessions.count) 个会话"
         count.sizeToFit()
         count.setFrameOrigin(NSPoint(x: close.frame.minX - count.frame.width - size.edgePadding, y: size.headerTop + 5))
@@ -253,8 +260,9 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         NSColor.clear.setFill()
         dirtyRect.fill(using: .copy)
         BubblePalette.drawCard(bounds)
+        drawDragHandle()
         BubblePalette.rule.setFill()
-        NSRect(x: cardSize.inset, y: cardSize.separatorY - 2,
+        NSRect(x: bounds.minX + cardSize.inset, y: separatorY,
                width: max(0, bounds.width - 2 * cardSize.inset), height: 1).fill()
     }
 
