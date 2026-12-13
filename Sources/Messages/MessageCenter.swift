@@ -6,7 +6,7 @@ struct PetMessage: Equatable {
     let source: String
     let text: String
     let createdAt: Date
-    var session: DSHSession?
+    let session: AgentSession?
 }
 
 @MainActor
@@ -37,14 +37,15 @@ final class MessageCenter {
 
     deinit { timer?.cancel() }
 
-    func upsert(id: String, kind: MessageKind, source: String, text: String, session: DSHSession? = nil) {
+    func upsert(id: String, kind: MessageKind, source: String, text: String, session: AgentSession? = nil) {
         let index = entries.firstIndex { $0.message.id == id }
         let old = index.map { entries[$0].message }
         let message = PetMessage(
             id: id, kind: kind, source: source, text: text, createdAt: old?.createdAt ?? Date(), session: session
         )
         // A title arriving late must not restart the visible lifetime of a completion.
-        if let session, let index, old?.session?.event == session.event, old?.kind == kind {
+        if let session, let index, old?.session?.key == session.key,
+           old?.session?.event == session.event, old?.kind == kind {
             entries[index].message = message
             if old != message { onChange?() }
             return

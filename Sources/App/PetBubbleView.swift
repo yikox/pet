@@ -1,25 +1,69 @@
 import AppKit
 
+enum CardSize: String, CaseIterable {
+    case compact, medium, original
+
+    var title: String {
+        switch self {
+        case .compact: "紧凑"
+        case .medium: "适中"
+        case .original: "原始"
+        }
+    }
+
+    // Tighten the original layout in two steps without changing the fonts or speech tail.
+    private var step: CGFloat {
+        switch self {
+        case .compact: 2
+        case .medium: 1
+        case .original: 0
+        }
+    }
+
+    static let minimumWidth: CGFloat = 250
+    var width: CGFloat { 344 - 32 * step }
+    var minimumHeight: CGFloat { 144 - 16 * step }
+    var inset: CGFloat { 15 - 2 * step }
+    var edgePadding: CGFloat { 12 - step }
+    var headerTop: CGFloat { 12 - 2 * step }
+    var headerGap: CGFloat { 10 - step }
+    var separatorY: CGFloat { 49 - 5 * step }
+    var closeSize: CGFloat { 24 - step }
+
+    var bubbleIconSize: CGFloat { 28 - 2 * step }
+    var bubbleBodyTop: CGFloat { separatorY + 10 - 2 * step }
+    var footerGap: CGFloat { 11 - 2 * step }
+    var footerHeight: CGFloat { 26 - 2 * step }
+    var bubbleChromeHeight: CGFloat { bubbleBodyTop + footerGap + footerHeight + edgePadding }
+    var arrowWidth: CGFloat { 25 - 2 * step }
+    var expandWidth: CGFloat { 48 - 4 * step }
+    func actionWidth(linked: Bool) -> CGFloat { (linked ? 74 : 64) - 2 * step }
+
+    var listBodyTop: CGFloat { separatorY + 6 - step }
+    var rowHeight: CGFloat { 58 - 5 * step }
+    var rowInset: CGFloat { 10 - step }
+    var rowLabelY: CGFloat { 8 - step }
+    var rowTitleY: CGFloat { 26 - 2 * step }
+}
+
 @MainActor
 final class PetBubbleView: NSView {
-    static let preferredWidth: CGFloat = 344
-    static let minimumWidth: CGFloat = 250
-    static let minimumHeight: CGFloat = 144
-    private static let inset: CGFloat = 15
-    private static let bodyTop: CGFloat = 59
-    private static let footerGap: CGFloat = 11
-    private static let footerHeight: CGFloat = 26
-    private static let bottom: CGFloat = 12
-    private static let fixedHeight = bodyTop + footerGap + footerHeight + bottom
     private static let font = NSFont.systemFont(ofSize: 13)
     private static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: font)) + 2
 
+    var cardSize = CardSize.compact {
+        didSet {
+            guard cardSize != oldValue else { return }
+            needsLayout = true
+            needsDisplay = true
+        }
+    }
     var navigate: ((Int) -> Void)?
     var dismiss: (() -> Void)?
-    var open: ((String) -> Void)?
+    var open: ((AgentSession) -> Void)?
     var resized: (() -> Void)?
-    var openingID: String? {
-        didSet { if openingID != oldValue { needsLayout = true } }
+    var openingKeys: Set<SessionKey> = [] {
+        didSet { if openingKeys != oldValue { needsLayout = true } }
     }
 
     private let source = NSTextField(labelWithString: "")
@@ -52,7 +96,8 @@ final class PetBubbleView: NSView {
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.preferredWidth, height: Self.minimumHeight))
+        let size = CardSize.compact
+        super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.minimumHeight))
         setAccessibilityRole(.group)
         setAccessibilityLabel("Pet 提醒")
 
@@ -161,13 +206,15 @@ final class PetBubbleView: NSView {
     }
 
     func size(fitting limit: NSSize) -> NSSize {
-        let natural = textHeight(at: limit.width - Self.inset * 2 - 4)
-        let available = max(Self.lineHeight, limit.height - Self.fixedHeight - stackHeight)
+        let width = min(limit.width, cardSize.width)
+        let chrome = cardSize.bubbleChromeHeight
+        let natural = textHeight(at: width - 2 * cardSize.inset - 4)
+        let available = max(0, limit.height - chrome - stackHeight)
         let collapsed = min(natural, available, 3 * Self.lineHeight + 2)
         canExpand = natural > collapsed
         // With no extra vertical space, expansion still exposes a scrollable reader.
         let height = expanded ? min(natural, available, 245) : collapsed
-        return NSSize(width: limit.width, height: Self.fixedHeight + height + stackHeight)
+        return NSSize(width: width, height: min(limit.height, chrome + height + stackHeight))
     }
 
     // Only the little speech tail extends into the gap between the two windows.
@@ -205,43 +252,54 @@ final class PetBubbleView: NSView {
     override func layout() {
         super.layout()
         guard !cardFrame.isEmpty else { return }
-        let inset = cardFrame.minX + Self.inset
-        let width = cardFrame.width - 2 * Self.inset
-        let height = max(1, cardFrame.height - Self.fixedHeight)
+        let size = cardSize
+        let inset = cardFrame.minX + size.inset
+        let width = max(1, cardFrame.width - 2 * size.inset)
+        let height = max(1, cardFrame.height - size.bubbleChromeHeight)
         let top = cardFrame.minY
-        icon.frame = NSRect(x: inset, y: top + 12, width: 28, height: 28)
+        icon.frame = NSRect(x: inset, y: top + size.headerTop, width: size.bubbleIconSize, height: size.bubbleIconSize)
         let linked = message?.session != nil
         close.isHidden = !linked
-        close.frame = NSRect(x: inset + width - 24, y: top + 13, width: 24, height: 24)
+        close.frame = NSRect(x: inset + width - size.closeSize, y: top + size.headerTop + 1,
+                             width: size.closeSize, height: size.closeSize)
         let timeWidth = ceil(timestamp.intrinsicContentSize.width)
-        let timeX = inset + width - timeWidth - (linked ? 32 : 0)
-        timestamp.frame = NSRect(x: timeX, y: top + 12, width: timeWidth, height: 16)
-        source.frame = NSRect(x: inset + 38, y: top + 11, width: max(1, timeX - inset - 46), height: 18)
-        status.frame = NSRect(x: inset + 38, y: top + 29, width: width - 38, height: 15)
+        let timeX = linked ? close.frame.minX - (size.headerGap - 2) - timeWidth : inset + width - timeWidth
+        let textX = icon.frame.maxX + size.headerGap
+        let textY = icon.frame.midY - 15
+        timestamp.frame = NSRect(x: timeX, y: textY + 1, width: timeWidth, height: 16)
+        source.frame = NSRect(x: textX, y: textY, width: max(1, timeX - textX - (size.headerGap - 2)), height: 18)
+        status.frame = NSRect(x: textX, y: source.frame.maxY, width: max(1, inset + width - textX), height: 15)
 
-        let bodyRect = NSRect(x: inset, y: top + Self.bodyTop, width: width, height: height)
+        let bodyRect = NSRect(x: inset, y: top + size.bubbleBodyTop, width: width, height: height)
         let showReader = expanded && canExpand
         preview.isHidden = showReader
         scroll.isHidden = !showReader
         if showReader {
+            let clip = scroll.contentView
+            let oldOrigin = clip.bounds.origin
             let needsScroller = textHeight(at: width) > height
             scroll.hasVerticalScroller = needsScroller
             scroll.frame = bodyRect
             let textWidth = max(1, width - (needsScroller ? 14 : 0))
             readingText.setFrameSize(NSSize(width: textWidth, height: max(height, textHeight(at: textWidth))))
-            if resetScroll {
-                scroll.contentView.scroll(to: .zero)
-                scroll.reflectScrolledClipView(scroll.contentView)
-                resetScroll = false
+            let origin = resetScroll ? .zero : clip.constrainBoundsRect(NSRect(origin: oldOrigin, size: clip.bounds.size)).origin
+            if resetScroll || origin != clip.bounds.origin {
+                clip.scroll(to: origin)
+                scroll.reflectScrolledClipView(clip)
             }
+            resetScroll = false
         } else {
             preview.frame = bodyRect
         }
 
         // Cover the collapsed card, below the actual controls. In the long reader
         // keep the target inside the document so the scroller and wheel still work.
-        if linked {
-            jump.setLabel(openingID == message?.session?.id ? "正在打开…" : "打开会话 ↗")
+        if let session = message?.session {
+            let opening = openingKeys.contains(session.key)
+            jump.setLabel(opening ? "正在打开…" : "打开会话 ↗")
+            let label = "\(opening ? "正在打开" : "打开会话")：\(session.contextLabel)"
+            jump.toolTip = label
+            jump.setAccessibilityLabel(label)
             let host: NSView = showReader ? readingText : self
             if bodyLink.superview !== host {
                 bodyLink.removeFromSuperview()
@@ -253,24 +311,25 @@ final class PetBubbleView: NSView {
             bodyLink.removeFromSuperview()
         }
 
-        let footer = bodyRect.maxY + Self.footerGap
+        let footer = bodyRect.maxY + size.footerGap
         let nav = total > 1
         previous.isHidden = !nav
         next.isHidden = !nav
-        let arrowWidth: CGFloat = width < 240 ? 20 : 25
-        let expandWidth: CGFloat = width < 240 ? 36 : 48
-        previous.frame = NSRect(x: inset, y: footer, width: arrowWidth, height: Self.footerHeight)
+        let arrowWidth = width < 240 ? 20 : size.arrowWidth
+        let expandWidth = width < 240 ? 36 : size.expandWidth
+        previous.frame = NSRect(x: inset, y: footer, width: arrowWidth, height: size.footerHeight)
         count.isHidden = !nav
-        let actionWidth: CGFloat = linked ? 74 : 64
+        let actionWidth = size.actionWidth(linked: linked)
         let free = width - actionWidth - (canExpand ? expandWidth + 6 : 0) - arrowWidth * 2 - 8
         let countWidth = min(max(39, ceil(count.intrinsicContentSize.width)), free)
-        count.frame = NSRect(x: previous.frame.maxX + 2, y: footer + 6, width: max(1, countWidth), height: 14)
-        next.frame = NSRect(x: count.frame.maxX + 2, y: footer, width: arrowWidth, height: Self.footerHeight)
+        count.frame = NSRect(x: previous.frame.maxX + 2, y: footer + floor((size.footerHeight - 14) / 2),
+                             width: max(1, countWidth), height: 14)
+        next.frame = NSRect(x: count.frame.maxX + 2, y: footer, width: arrowWidth, height: size.footerHeight)
         done.isHidden = linked
         jump.isHidden = !linked
-        let actionFrame = NSRect(x: inset + width - actionWidth, y: footer, width: actionWidth, height: Self.footerHeight)
+        let actionFrame = NSRect(x: inset + width - actionWidth, y: footer, width: actionWidth, height: size.footerHeight)
         (linked ? jump : done).frame = actionFrame
-        expand.frame = NSRect(x: actionFrame.minX - expandWidth - 6, y: footer, width: expandWidth, height: Self.footerHeight)
+        expand.frame = NSRect(x: actionFrame.minX - expandWidth - 6, y: footer, width: expandWidth, height: size.footerHeight)
         expand.isHidden = !canExpand
         expand.setLabel(expanded ? "收起" : "展开")
     }
@@ -300,7 +359,8 @@ final class PetBubbleView: NSView {
         status.textColor?.withAlphaComponent(0.15).setFill()
         NSBezierPath(roundedRect: icon.frame, xRadius: 9, yRadius: 9).fill()
         BubblePalette.rule.setFill()
-        NSRect(x: front.minX + Self.inset, y: front.minY + 49, width: front.width - 2 * Self.inset, height: 1).fill()
+        NSRect(x: front.minX + cardSize.inset, y: front.minY + cardSize.separatorY,
+               width: max(0, front.width - 2 * cardSize.inset), height: 1).fill()
     }
 
     @objc private func moveBack() { navigate?(-1) }
@@ -308,7 +368,7 @@ final class PetBubbleView: NSView {
     @objc private func dismissCurrent() { dismiss?() }
     @objc private func openSession() {
         guard let session = message?.session else { return }
-        open?(session.id)
+        open?(session)
     }
     @objc private func toggleExpanded() {
         expanded.toggle()

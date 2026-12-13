@@ -68,6 +68,7 @@ private final class PetDragView: NSView {
 final class PetDesktop: NSObject, NSWindowDelegate {
     private enum Side { case left, right, above, below }
     private static let scales = [75, 100, 125, 150]
+    private static let cardSizeKey = "Pet.cardSize"
     private static let displayNumber = NSDeviceDescriptionKey("NSScreenNumber")
     private let defaults = UserDefaults.standard
     private let center: MessageCenter
@@ -81,6 +82,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     private let toggleItem = NSMenuItem()
     private let floatItem = NSMenuItem()
     private var scaleItems: [NSMenuItem] = []
+    private let cardSizeMenu = NSMenu()
     private let petPanel: PetPanel
     private let cardPanel: PetPanel
     private var screen: NSScreen?
@@ -106,7 +108,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         dragView.autoresizingMask = [.width, .height]
         dragView.setAccessibilityElement(true)
         dragView.setAccessibilityRole(.button)
-        dragView.setAccessibilityLabel("切换 DeepSeek Harness 会话列表")
+        dragView.setAccessibilityLabel("切换 Agent 会话列表")
         container.addSubview(avatar)
         container.addSubview(badge)
         container.addSubview(dragView)
@@ -116,6 +118,8 @@ final class PetDesktop: NSObject, NSWindowDelegate {
 
         let savedScale = defaults.integer(forKey: "Pet.scale")
         if Self.scales.contains(savedScale) { scale = savedScale }
+        let savedCardSize = defaults.string(forKey: Self.cardSizeKey).flatMap(CardSize.init(rawValue:))
+        applyCardSize(savedCardSize ?? .compact)
         floating = defaults.object(forKey: "Pet.floating") as? Bool ?? true
         petPanel.delegate = self
         cardPanel.delegate = self
@@ -132,11 +136,17 @@ final class PetDesktop: NSObject, NSWindowDelegate {
             center.dismiss(id: selectedID)
         }
         bubble.resized = { [weak self] in self?.positionCard() }
-        bubble.open = { [weak sessions] id in sessions?.open(id) }
+        bubble.open = { [weak sessions] row in sessions?.open(row) }
         list.open = bubble.open
         list.dismiss = { [weak self] in self?.setSessionsShown(false) }
-        sessions.onOpened = { [weak self] in self?.raiseHarness() }
-        sessions.onOpenFailed = { [weak self] in self?.navigationFailed() }
+        sessions.openCodex = Self.openCodex
+        sessions.onOpened = { [weak self] source in
+            switch source {
+            case .dsh: self?.raiseHarness()
+            case .codex: self?.setSessionsShown(false)
+            }
+        }
+        sessions.onOpenFailed = { [weak self] source in self?.navigationFailed(for: source) }
         sessions.onChange = { [weak self] in self?.sessionsChanged() }
         center.onChange = { [weak self] in self?.messagesChanged() }
 
@@ -178,10 +188,21 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         }
         zoom.submenu = zoomMenu
         menu.addItem(zoom)
+
+        let sizing = NSMenuItem(title: "消息框大小", action: nil, keyEquivalent: "")
+        cardSizeMenu.autoenablesItems = false
+        for size in CardSize.allCases {
+            let item = cardSizeMenu.addItem(withTitle: size.title, action: #selector(changeCardSize(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = size.rawValue
+        }
+        sizing.submenu = cardSizeMenu
+        menu.addItem(sizing)
         menu.addItem(.separator())
         _ = add("选择 Live2D 模型…", #selector(chooseModel))
         _ = add("使用内置形象", #selector(useDefaultAvatar))
         menu.addItem(.separator())
+        _ = add("Codex 会话提醒…", #selector(manageCodex))
         _ = add("预览等待提醒", #selector(showExample))
         _ = add("退出 Pet", #selector(quit), key: "q")
         status.menu = menu
@@ -192,6 +213,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         toggleItem.title = shown ? "隐藏桌宠" : "显示桌宠"
         floatItem.state = floating ? .on : .off
         scaleItems.forEach { $0.state = $0.tag == scale ? .on : .off }
+        cardSizeMenu.items.forEach { $0.state = ($0.representedObject as? String) == bubble.cardSize.rawValue ? .on : .off }
     }
 
     @objc private func toggleShown() { setShown(!shown) }
@@ -224,11 +246,30 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         updateMenu()
     }
 
+    @objc private func changeCardSize(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let size = CardSize(rawValue: raw) else { return }
+        applyCardSize(size)
+        defaults.set(size.rawValue, forKey: Self.cardSizeKey)
+        updateMenu()
+        if cardShown {
+            positionCard()
+            cardPanel.contentView?.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func applyCardSize(_ size: CardSize) {
+        bubble.cardSize = size
+        list.cardSize = size
+    }
+
     @objc private func chooseModel() {
         setShown(true)
         avatar.chooseModel()
     }
     @objc private func useDefaultAvatar() { avatar.useDefaultAvatar() }
+    @objc private func manageCodex() {
+        if CodexHookSettings.manage() { sessions.codex.clear() }
+    }
     @objc private func showExample() {
         setShown(true)
         center.upsert(id: "local.pet.example", kind: .waiting, source: "Pet · 示例提醒",
@@ -303,7 +344,8 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         let right = bounds.maxX - pet.maxX - gap
         let above = bounds.maxY - pet.maxY - gap
         let below = pet.minY - bounds.minY - gap
-        let fullWidth = min(PetBubbleView.preferredWidth, bounds.width)
+        let cardSize = bubble.cardSize
+        let fullWidth = min(cardSize.width, bounds.width)
         var width = fullWidth
         var height = bounds.height
         let chosen: Side
@@ -311,12 +353,12 @@ final class PetDesktop: NSObject, NSWindowDelegate {
             if side == .left, left >= fullWidth { chosen = .left }
             else if side == .right, right >= fullWidth { chosen = .right }
             else { chosen = right >= left ? .right : .left }
-        } else if max(above, below) >= PetBubbleView.minimumHeight {
+        } else if max(above, below) >= cardSize.minimumHeight {
             chosen = above >= below ? .above : .below
             height = max(above, below)
         } else {
             chosen = right >= left ? .right : .left
-            width = max(min(fullWidth, PetBubbleView.minimumWidth), left, right)
+            width = max(min(fullWidth, CardSize.minimumWidth), left, right)
         }
         side = chosen
         let limit = NSSize(width: width, height: height)
@@ -341,7 +383,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         showingSessions = value
         if value {
             reportVisibleMessage()
-            list.update(sessions.sessions, connected: sessions.connected, resetScroll: true)
+            list.update(sessions.sessions, resetScroll: true)
         }
         refreshWindows()
     }
@@ -351,19 +393,39 @@ final class PetDesktop: NSObject, NSWindowDelegate {
     private func raiseHarness() {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.deepseek.dsh").first,
               let url = app.bundleURL, let link = URL(string: "dsh://open") else {
-            navigationFailed()
+            navigationFailed(for: .dsh)
             return
         }
         setSessionsShown(false)
         NSWorkspace.shared.open([link], withApplicationAt: url, configuration: .init()) { [weak self] _, error in
-            if error != nil { Task { @MainActor in self?.navigationFailed() } }
+            if error != nil { Task { @MainActor in self?.navigationFailed(for: .dsh) } }
         }
     }
 
-    private func navigationFailed() {
-        let id = "pet.dsh.navigation"
-        center.upsert(id: id, kind: .info, source: "DeepSeek Harness",
-                      text: "未能打开会话。请确认 DSH 已连接，再点鲸鱼娘重试。")
+    private static func openCodex(_ link: URL, completion: @escaping (Bool) -> Void) {
+        let bundleID = "com.openai.codex"
+        let workspace = NSWorkspace.shared
+        // Resolve the installed bundle, not the default handler or only running clients.
+        guard let bundleURL = workspace.urlForApplication(withBundleIdentifier: bundleID),
+              bundleURL.isFileURL, Bundle(url: bundleURL)?.bundleIdentifier == bundleID else {
+            completion(false)
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.promptsUserIfNeeded = false
+        workspace.open([link], withApplicationAt: bundleURL, configuration: configuration) { application, error in
+            let opened = error == nil && application?.bundleIdentifier == bundleID
+            Task { @MainActor in completion(opened) }
+        }
+    }
+
+    private func navigationFailed(for source: SessionSource) {
+        let id = "pet.\(source.rawValue).navigation"
+        let text = switch source {
+        case .dsh: "未能打开 DSH 会话。请确认 DSH 已连接，再点桌宠重试。"
+        case .codex: "未能打开 Codex 会话。请确认已安装 Codex 桌面应用，再点桌宠重试。"
+        }
+        center.upsert(id: id, kind: .info, source: source.displayName, text: text)
         selectedID = id
         if showingSessions { setSessionsShown(false) } else { refreshWindows() }
     }
@@ -375,13 +437,14 @@ final class PetDesktop: NSObject, NSWindowDelegate {
             let n = rows.count { $0.phase == phase }
             return n == 0 ? nil : "\(n) 个\(phase.badge.title)"
         }
-        let summary = rows.isEmpty ? (sessions.connected ? "当前空闲" : "DSH 未连接") : counts.joined(separator: " · ")
-        dragView.toolTip = "单击查看会话，拖动调整位置\n\(summary)"
+        var summary = rows.isEmpty ? "暂无会话" : counts.joined(separator: " · ")
+        if !sessions.connected { summary += "\nDSH 未连接" }
+        dragView.toolTip = "单击查看 Agent 会话，拖动调整位置\n\(summary)"
         dragView.setAccessibilityHelp(dragView.toolTip)
-        bubble.openingID = sessions.openingID
-        list.openingID = sessions.openingID
+        bubble.openingKeys = sessions.openingKeys
+        list.openingKeys = sessions.openingKeys
         guard showingSessions else { return }
-        list.update(sessions.sessions, connected: sessions.connected)
+        list.update(rows)
         positionCard()
     }
 

@@ -8,6 +8,7 @@ enum MessageRequest: Codable {
     case show(id: String, kind: MessageKind, source: String, text: String)
     case dismiss(id: String)
     case connectDSH
+    case codex(CodexEvent)
 
     var rejection: MessageRejection? {
         switch self {
@@ -19,6 +20,8 @@ enum MessageRequest: Codable {
             return nil
         case let .dismiss(id):
             return Self.validateID(id)
+        case let .codex(event):
+            return event.valid ? nil : .malformed
         case .connectDSH:
             return nil
         }

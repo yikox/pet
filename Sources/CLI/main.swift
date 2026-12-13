@@ -57,6 +57,10 @@ private func parse(_ arguments: [String]) throws -> MessageRequest {
 }
 
 private func run(_ arguments: [String]) -> Int32 {
+    if arguments == ["codex-hook"] {
+        CodexHook.forward()
+        return 0 // A missing desktop pet must never affect the Codex turn.
+    }
     if arguments == ["--help"] || arguments == ["-h"] {
         print(usage)
         return 0

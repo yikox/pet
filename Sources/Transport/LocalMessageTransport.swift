@@ -110,7 +110,7 @@ enum LocalMessageTransport {
         guard uid == geteuid() else { throw LocalMessageError.wrongPeer }
     }
 
-    static func sendRequest(_ request: MessageRequest) throws {
+    static func sendRequest(_ request: MessageRequest, timeout: DispatchTimeInterval = LocalMessageTransport.timeout) throws {
         if let rejection = request.rejection { throw rejection }
         let endpoint = try LocalMessageEndpoint()
         try endpoint.verifyDirectory()

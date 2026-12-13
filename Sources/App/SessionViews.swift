@@ -47,7 +47,7 @@ final class SessionBadgeView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ sessions: [DSHSession]) {
+    func update(_ sessions: [AgentSession]) {
         phase = sessions.first?.phase
         isHidden = phase == nil
         let running = sessions.count { $0.phase == .running }
@@ -106,36 +106,47 @@ final class SessionBadgeView: NSView {
 
 @MainActor
 final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    private static let top: CGFloat = 55
-    private static let bottom: CGFloat = 12
-    private static let rowHeight: CGFloat = 58
     private static let identifier = NSUserInterfaceItemIdentifier("session")
-    private let title = NSTextField(labelWithString: "DeepSeek Harness")
+    private let title = NSTextField(labelWithString: "Agent 会话")
     private let count = NSTextField(labelWithString: "")
     private let close = CardButton(symbol: "xmark", label: "关闭会话列表")
-    private let empty = NSTextField(labelWithString: "")
+    private let empty = NSTextField(labelWithString: "暂无会话")
     private let scroll = CardScrollView()
     private let table = NSTableView()
     private let column = NSTableColumn(identifier: identifier)
-    private var sessions: [DSHSession] = []
-    var openingID: String? {
+    private var sessions: [AgentSession] = []
+    private var scrollOffsetAfterResize: CGFloat?
+    var cardSize = CardSize.compact {
         didSet {
-            guard openingID != oldValue else { return }
-            for (index, row) in sessions.enumerated() where row.id == openingID || row.id == oldValue {
+            guard cardSize != oldValue else { return }
+            // Keep the same row and fraction of that row in view after the frame changes.
+            let offset = scrollOffsetAfterResize ?? scroll.contentView.bounds.minY
+            updateRowHeight()
+            table.reloadData()
+            scrollOffsetAfterResize = offset * cardSize.rowHeight / oldValue.rowHeight
+            needsLayout = true
+            needsDisplay = true
+        }
+    }
+    var openingKeys: Set<SessionKey> = [] {
+        didSet {
+            let changed = openingKeys.symmetricDifference(oldValue)
+            for (index, row) in sessions.enumerated() where changed.contains(row.key) {
                 let button = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? SessionRow
-                button?.update(row, opening: row.id == openingID)
+                button?.update(row, opening: openingKeys.contains(row.key))
             }
         }
     }
-    var open: ((String) -> Void)?
+    var open: ((AgentSession) -> Void)?
     var dismiss: (() -> Void)?
 
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: PetBubbleView.preferredWidth, height: PetBubbleView.minimumHeight))
+        let size = CardSize.compact
+        super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.minimumHeight))
         setAccessibilityRole(.group)
-        setAccessibilityLabel("DeepSeek Harness 会话")
+        setAccessibilityLabel("Agent 会话")
         title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.textColor = BubblePalette.ink
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -153,7 +164,7 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         table.focusRingType = .none
         table.usesAutomaticRowHeights = false
         table.intercellSpacing = NSSize(width: 0, height: 4)
-        table.rowHeight = Self.rowHeight - table.intercellSpacing.height
+        updateRowHeight()
         table.addTableColumn(column)
         table.dataSource = self
         table.delegate = self
@@ -168,18 +179,24 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ values: [DSHSession], connected: Bool, resetScroll: Bool = false) {
-        if resetScroll { table.scroll(.zero) }
+    private func updateRowHeight() {
+        table.rowHeight = cardSize.rowHeight - table.intercellSpacing.height
+    }
+
+    func update(_ values: [AgentSession], resetScroll: Bool = false) {
+        if resetScroll {
+            scrollOffsetAfterResize = nil
+            table.scroll(.zero)
+        }
         count.setAccessibilityLabel("\(values.count) 个会话")
-        empty.stringValue = connected ? "当前空闲，暂无会话" : "尚未连接 DeepSeek Harness"
         empty.isHidden = !values.isEmpty
         scroll.isHidden = values.isEmpty
         guard sessions != values else { return }
 
         // Keep the first visible session anchored when new urgent rows enter above it.
-        let y = scroll.contentView.bounds.minY
-        let top = Int(y / Self.rowHeight)
-        let anchor = top > 0 && sessions.indices.contains(top) ? sessions[top].id : nil
+        let y = scrollOffsetAfterResize ?? scroll.contentView.bounds.minY
+        let top = Int(y / cardSize.rowHeight)
+        let anchor = top > 0 && sessions.indices.contains(top) ? sessions[top].key : nil
         let old = sessions
         sessions = values
         NSAnimationContext.runAnimationGroup { context in
@@ -188,32 +205,41 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             let changed = IndexSet(values.indices.filter { !old.indices.contains($0) || old[$0] != values[$0] })
             table.reloadData(forRowIndexes: changed, columnIndexes: [0])
         }
-        if let anchor, let index = values.firstIndex(where: { $0.id == anchor }), index != top {
-            table.scroll(NSPoint(x: 0, y: y + CGFloat(index - top) * Self.rowHeight))
+        if let anchor, let index = values.firstIndex(where: { $0.key == anchor }), index != top {
+            let offset = y + CGFloat(index - top) * cardSize.rowHeight
+            if scrollOffsetAfterResize != nil { scrollOffsetAfterResize = offset }
+            else { table.scroll(NSPoint(x: 0, y: offset)) }
         }
         needsLayout = true
     }
 
     func size(fitting limit: NSSize) -> NSSize {
-        let rows = min(CGFloat(sessions.count), 5) * Self.rowHeight
-        let height = sessions.isEmpty ? PetBubbleView.minimumHeight : Self.top + rows + Self.bottom
-        return NSSize(width: limit.width, height: min(limit.height, height))
+        let rows = min(CGFloat(sessions.count), 5) * cardSize.rowHeight
+        let height = sessions.isEmpty ? cardSize.minimumHeight : cardSize.listBodyTop + rows + cardSize.edgePadding
+        return NSSize(width: min(limit.width, cardSize.width), height: min(limit.height, height))
     }
 
     override func layout() {
         super.layout()
-        close.frame = NSRect(x: bounds.width - 39, y: 12, width: 24, height: 24)
+        let size = cardSize
+        close.frame = NSRect(x: bounds.width - size.inset - size.closeSize, y: size.headerTop,
+                             width: size.closeSize, height: size.closeSize)
         count.stringValue = bounds.width < 270 ? String(sessions.count) : "\(sessions.count) 个会话"
         count.sizeToFit()
-        count.setFrameOrigin(NSPoint(x: close.frame.minX - count.frame.width - 12, y: 17))
-        title.frame = NSRect(x: 15, y: 14, width: count.frame.minX - 22, height: 20)
-        let body = NSRect(x: 12, y: Self.top, width: bounds.width - 24,
-                          height: max(1, bounds.height - Self.top - Self.bottom))
+        count.setFrameOrigin(NSPoint(x: close.frame.minX - count.frame.width - size.edgePadding, y: size.headerTop + 5))
+        title.frame = NSRect(x: size.inset, y: size.headerTop + 2,
+                             width: max(1, count.frame.minX - size.inset - 7), height: 20)
+        let body = NSRect(x: size.edgePadding, y: size.listBodyTop, width: max(1, bounds.width - 2 * size.edgePadding),
+                          height: max(1, bounds.height - size.listBodyTop - size.edgePadding))
         empty.frame = NSRect(x: body.minX, y: body.midY - 10, width: body.width, height: 20)
         scroll.frame = body
         if column.width != scroll.contentSize.width {
             column.width = scroll.contentSize.width
             table.tile()
+        }
+        if let offset = scrollOffsetAfterResize {
+            scrollOffsetAfterResize = nil
+            table.scroll(NSPoint(x: 0, y: offset))
         }
     }
 
@@ -222,7 +248,8 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         dirtyRect.fill(using: .copy)
         BubblePalette.drawCard(bounds)
         BubblePalette.rule.setFill()
-        NSRect(x: 15, y: 47, width: bounds.width - 30, height: 1).fill()
+        NSRect(x: cardSize.inset, y: cardSize.separatorY - 2,
+               width: max(0, bounds.width - 2 * cardSize.inset), height: 1).fill()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { sessions.count }
@@ -230,13 +257,17 @@ final class SessionListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let button = tableView.makeView(withIdentifier: Self.identifier, owner: self) as? SessionRow ?? SessionRow()
         button.identifier = Self.identifier
-        button.update(sessions[row], opening: sessions[row].id == openingID)
+        button.cardSize = cardSize
+        let session = sessions[row]
+        button.update(session, opening: openingKeys.contains(session.key))
         button.target = self
         button.action = #selector(openSession(_:))
         return button
     }
 
-    @objc private func openSession(_ row: SessionRow) { open?(row.sessionID) }
+    @objc private func openSession(_ row: SessionRow) {
+        if let session = row.session { open?(session) }
+    }
     @objc private func closeList() { dismiss?() }
 }
 
@@ -246,7 +277,8 @@ private final class SessionRow: CardButton {
     private let name = NSTextField(labelWithString: "")
     private let arrow = NSImageView()
     private var color = NSColor.clear
-    private(set) var sessionID = ""
+    private(set) var session: AgentSession?
+    var cardSize = CardSize.compact
     override var isFlipped: Bool { true }
 
     init() {
@@ -268,12 +300,12 @@ private final class SessionRow: CardButton {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ session: DSHSession, opening: Bool) {
-        sessionID = session.id
+    func update(_ session: AgentSession, opening: Bool) {
+        self.session = session
         color = session.phase.dot
         phase.stringValue = opening ? "正在打开…" : session.phase.badge.title
         phase.textColor = session.phase.badge.color
-        workspace.stringValue = (session.workspace as NSString).lastPathComponent
+        workspace.stringValue = session.contextLabel
         name.stringValue = session.title
         toolTip = "\(workspace.stringValue) · \(session.title)"
         setAccessibilityLabel("\(phase.stringValue)，\(workspace.stringValue)，\(session.title)，打开会话")
@@ -285,17 +317,20 @@ private final class SessionRow: CardButton {
 
     override func layout() {
         super.layout()
+        let inset = cardSize.rowInset
+        let top = cardSize.rowLabelY
         phase.sizeToFit()
-        phase.setFrameOrigin(NSPoint(x: 21, y: 8))
-        workspace.frame = NSRect(x: phase.frame.maxX + 10, y: 8,
-                                 width: max(1, bounds.width - phase.frame.maxX - 46), height: 16)
-        name.frame = NSRect(x: 10, y: 26, width: max(1, bounds.width - 46), height: 19)
-        arrow.frame = NSRect(x: bounds.width - 29, y: bounds.midY - 9, width: 18, height: 18)
+        phase.setFrameOrigin(NSPoint(x: inset + 11, y: top))
+        arrow.frame = NSRect(x: bounds.width - inset - 19, y: bounds.midY - 9, width: 18, height: 18)
+        let textRight = arrow.frame.minX - 7
+        let workspaceX = phase.frame.maxX + inset
+        workspace.frame = NSRect(x: workspaceX, y: top, width: max(1, textRight - workspaceX), height: 16)
+        name.frame = NSRect(x: inset, y: cardSize.rowTitleY, width: max(1, textRight - inset), height: 19)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         color.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 11, y: 11.5, width: 7, height: 7)).fill()
+        NSBezierPath(ovalIn: NSRect(x: cardSize.rowInset + 1, y: cardSize.rowLabelY + 3.5, width: 7, height: 7)).fill()
     }
 }
