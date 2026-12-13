@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Whale Girl session alerts",
+    "description": "Open Pet on macOS and click Whale Girl to see running sessions, questions, approvals and ended turns across workspaces. Click an alert or row to return to DSH. Approvals and answers stay in DSH. The desktop window shares main session IDs, titles, workspace names and status locally, not conversation text. Disable to stop syncing."
+  }
+}

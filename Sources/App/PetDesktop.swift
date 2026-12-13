@@ -1,0 +1,503 @@
+import AppKit
+
+// Never make these panels key: their controls handle the first click without taking input focus.
+private final class PetPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(content: NSView, shadow: Bool) {
+        super.init(contentRect: content.frame, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = shadow
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        isReleasedWhenClosed = false
+        contentView = content
+    }
+}
+
+private final class PetDragView: NSView {
+    var move: ((NSPoint, NSPoint) -> Void)?
+    var finish: (() -> Void)?
+    var click: (() -> Void)?
+    private let threshold: CGFloat = 4
+    private var grab: (point: NSPoint, origin: NSPoint)?
+    private var moved = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        moved = false
+        grab = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let grab else { return }
+        let point = NSEvent.mouseLocation
+        let dx = point.x - grab.point.x, dy = point.y - grab.point.y
+        guard moved || hypot(dx, dy) >= threshold else { return }
+        moved = true
+        move?(NSPoint(x: grab.origin.x + dx, y: grab.origin.y + dy), point)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let grab else { return }
+        self.grab = nil
+        if moved { finish?(); return }
+        guard let point = window?.convertPoint(toScreen: event.locationInWindow),
+              hypot(point.x - grab.point.x, point.y - grab.point.y) < threshold else { return }
+        click?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        click?()
+        return true
+    }
+}
+
+@MainActor
+final class PetDesktop: NSObject, NSWindowDelegate {
+    private enum Side { case left, right, above, below }
+    private static let scales = [75, 100, 125, 150]
+    private static let displayNumber = NSDeviceDescriptionKey("NSScreenNumber")
+    private let defaults = UserDefaults.standard
+    private let center: MessageCenter
+    private let sessions: SessionCenter
+    private let avatar = PetAvatarView(frame: NSRect(x: 0, y: 0, width: 160, height: 160))
+    private let bubble = PetBubbleView()
+    private let list = SessionListView()
+    private let badge = SessionBadgeView()
+    private let dragView = PetDragView()
+    private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let toggleItem = NSMenuItem()
+    private let floatItem = NSMenuItem()
+    private var scaleItems: [NSMenuItem] = []
+    private let petPanel: PetPanel
+    private let cardPanel: PetPanel
+    private var screen: NSScreen?
+    private var side: Side?
+    private var scale = 100
+    private var floating = true
+    private var shown = true
+    private var rendering = false
+    private var showingSessions = false
+    private var cardShown = false
+    private var cardReady = false
+    private var transition = 0
+    private var messages: [PetMessage] = []
+    private var selectedID: String?
+    private var reportedID: String?
+
+    init(center: MessageCenter, sessions: SessionCenter) {
+        self.center = center
+        self.sessions = sessions
+        let container = NSView(frame: avatar.frame)
+        avatar.autoresizingMask = [.width, .height]
+        dragView.frame = container.bounds
+        dragView.autoresizingMask = [.width, .height]
+        dragView.setAccessibilityElement(true)
+        dragView.setAccessibilityRole(.button)
+        dragView.setAccessibilityLabel("切换 DeepSeek Harness 会话列表")
+        container.addSubview(avatar)
+        container.addSubview(badge)
+        container.addSubview(dragView)
+        petPanel = PetPanel(content: container, shadow: false)
+        cardPanel = PetPanel(content: bubble, shadow: true)
+        super.init()
+
+        let savedScale = defaults.integer(forKey: "Pet.scale")
+        if Self.scales.contains(savedScale) { scale = savedScale }
+        floating = defaults.object(forKey: "Pet.floating") as? Bool ?? true
+        petPanel.delegate = self
+        cardPanel.delegate = self
+        cardPanel.ignoresMouseEvents = true
+        dragView.move = { [weak self] origin, pointer in self?.drag(to: origin, pointer: pointer) }
+        dragView.finish = { [weak self] in self?.storePosition() }
+        dragView.click = { [weak self] in
+            guard let self else { return }
+            setSessionsShown(!showingSessions)
+        }
+        bubble.navigate = { [weak self] step in self?.navigate(by: step) }
+        bubble.dismiss = { [weak self] in
+            guard let self, let selectedID else { return }
+            center.dismiss(id: selectedID)
+        }
+        bubble.resized = { [weak self] in self?.positionCard() }
+        bubble.open = { [weak sessions] id in sessions?.open(id) }
+        list.open = bubble.open
+        list.dismiss = { [weak self] in self?.setSessionsShown(false) }
+        sessions.onOpened = { [weak self] in self?.raiseHarness() }
+        sessions.onOpenFailed = { [weak self] in self?.navigationFailed() }
+        sessions.onChange = { [weak self] in self?.sessionsChanged() }
+        center.onChange = { [weak self] in self?.messagesChanged() }
+
+        installMenu()
+        applyLevels()
+        restorePosition()
+        sessionsChanged()
+        messagesChanged()
+    }
+
+    private func installMenu() {
+        if let button = status.button {
+            button.image = WhaleMenuIcon.makeImage(accessibilityDescription: "Pet 桌宠")
+            button.toolTip = "Pet 桌宠"
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
+            return item
+        }
+        toggleItem.target = self
+        toggleItem.action = #selector(toggleShown)
+        menu.addItem(toggleItem)
+        floatItem.title = "保持置顶"
+        floatItem.target = self
+        floatItem.action = #selector(toggleFloating)
+        menu.addItem(floatItem)
+
+        let zoom = NSMenuItem(title: "桌宠缩放", action: nil, keyEquivalent: "")
+        let zoomMenu = NSMenu()
+        zoomMenu.autoenablesItems = false
+        for value in Self.scales {
+            let item = zoomMenu.addItem(withTitle: "\(value)%", action: #selector(changeScale(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = value
+            scaleItems.append(item)
+        }
+        zoom.submenu = zoomMenu
+        menu.addItem(zoom)
+        menu.addItem(.separator())
+        _ = add("选择 Live2D 模型…", #selector(chooseModel))
+        _ = add("使用内置形象", #selector(useDefaultAvatar))
+        menu.addItem(.separator())
+        _ = add("预览等待提醒", #selector(showExample))
+        _ = add("退出 Pet", #selector(quit), key: "q")
+        status.menu = menu
+        updateMenu()
+    }
+
+    private func updateMenu() {
+        toggleItem.title = shown ? "隐藏桌宠" : "显示桌宠"
+        floatItem.state = floating ? .on : .off
+        scaleItems.forEach { $0.state = $0.tag == scale ? .on : .off }
+    }
+
+    @objc private func toggleShown() { setShown(!shown) }
+
+    private func setShown(_ value: Bool) {
+        guard shown != value else { return }
+        shown = value
+        if !shown { showingSessions = false }
+        updateMenu()
+        refreshWindows()
+    }
+
+    @objc private func toggleFloating() {
+        floating.toggle()
+        defaults.set(floating, forKey: "Pet.floating")
+        applyLevels()
+        updateMenu()
+    }
+
+    private func applyLevels() {
+        let level: NSWindow.Level = floating ? .floating : .normal
+        petPanel.level = level
+        cardPanel.level = level
+    }
+
+    @objc private func changeScale(_ item: NSMenuItem) {
+        scale = item.tag
+        defaults.set(scale, forKey: "Pet.scale")
+        restorePosition()
+        updateMenu()
+    }
+
+    @objc private func chooseModel() {
+        setShown(true)
+        avatar.chooseModel()
+    }
+    @objc private func useDefaultAvatar() { avatar.useDefaultAvatar() }
+    @objc private func showExample() {
+        setShown(true)
+        center.upsert(id: "local.pet.example", kind: .waiting, source: "Pet · 示例提醒",
+                      text: "方案已准备好，正在等你确认。请回到原会话处理，点「知道了」只会关闭提醒。")
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func displayID(_ screen: NSScreen) -> String? {
+        guard let number = screen.deviceDescription[Self.displayNumber] as? NSNumber else { return nil }
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value)?.takeRetainedValue() else {
+            return number.stringValue
+        }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    private func visibleBounds(_ screen: NSScreen) -> NSRect {
+        let frame = screen.visibleFrame
+        return frame.insetBy(dx: min(12, frame.width / 8), dy: min(12, frame.height / 8))
+    }
+
+    private func petSize(in bounds: NSRect) -> CGFloat {
+        min(160 * CGFloat(scale) / 100, bounds.width, bounds.height)
+    }
+
+    func restorePosition() {
+        let saved = defaults.dictionary(forKey: "Pet.position")
+        let screenID = saved?["display"] as? String
+        let matching = screenID.flatMap { id in NSScreen.screens.first { displayID($0) == id } }
+        screen = matching ?? NSScreen.main ?? NSScreen.screens.first
+        if let screen {
+            let bounds = visibleBounds(screen)
+            let size = petSize(in: bounds)
+            let x = matching == nil ? 1 : CGFloat(min(1, max(0, saved?["x"] as? Double ?? 1)))
+            let y = matching == nil ? 0 : CGFloat(min(1, max(0, saved?["y"] as? Double ?? 0)))
+            placePet(at: NSPoint(x: bounds.minX + (bounds.width - size) * x,
+                                 y: bounds.minY + (bounds.height - size) * y), in: bounds)
+        }
+        refreshWindows()
+    }
+
+    private func storePosition() {
+        guard let screen, let id = displayID(screen) else { return }
+        let bounds = visibleBounds(screen)
+        let frame = petPanel.frame
+        let x = (frame.minX - bounds.minX) / max(1, bounds.width - frame.width)
+        let y = (frame.minY - bounds.minY) / max(1, bounds.height - frame.height)
+        defaults.set(["display": id, "x": Double(x), "y": Double(y)], forKey: "Pet.position")
+    }
+
+    private func drag(to origin: NSPoint, pointer: NSPoint) {
+        let screens = NSScreen.screens
+        guard let target = screens.first(where: { $0.frame.contains(pointer) }) ?? screen else { return }
+        screen = target
+        placePet(at: origin, in: visibleBounds(target))
+        positionCard()
+    }
+
+    private func placePet(at origin: NSPoint, in bounds: NSRect) {
+        let size = petSize(in: bounds)
+        badge.setFrameOrigin(NSPoint(x: min(size - badge.frame.width, floor(size * 0.62)), y: 0))
+        petPanel.setFrame(NSRect(x: min(max(origin.x, bounds.minX), bounds.maxX - size),
+                                 y: min(max(origin.y, bounds.minY), bounds.maxY - size),
+                                 width: size, height: size), display: true)
+    }
+
+    private func positionCard() {
+        guard let screen, shown, showingSessions || selectedID != nil else { return }
+        let bounds = visibleBounds(screen)
+        let pet = petPanel.frame
+        let gap: CGFloat = 12
+        let left = pet.minX - bounds.minX - gap
+        let right = bounds.maxX - pet.maxX - gap
+        let above = bounds.maxY - pet.maxY - gap
+        let below = pet.minY - bounds.minY - gap
+        let fullWidth = min(PetBubbleView.preferredWidth, bounds.width)
+        var width = fullWidth
+        var height = bounds.height
+        let chosen: Side
+        if max(left, right) >= fullWidth {
+            if side == .left, left >= fullWidth { chosen = .left }
+            else if side == .right, right >= fullWidth { chosen = .right }
+            else { chosen = right >= left ? .right : .left }
+        } else if max(above, below) >= PetBubbleView.minimumHeight {
+            chosen = above >= below ? .above : .below
+            height = max(above, below)
+        } else {
+            chosen = right >= left ? .right : .left
+            width = max(min(fullWidth, PetBubbleView.minimumWidth), left, right)
+        }
+        side = chosen
+        let limit = NSSize(width: width, height: height)
+        let size = showingSessions ? list.size(fitting: limit) : bubble.size(fitting: limit)
+        let x: CGFloat
+        let y: CGFloat
+        switch chosen {
+        case .left:  (x, y) = (pet.minX - gap - size.width, pet.midY - size.height / 2)
+        case .right: (x, y) = (pet.maxX + gap, pet.midY - size.height / 2)
+        case .above: (x, y) = (pet.midX - size.width / 2, pet.maxY + gap)
+        case .below: (x, y) = (pet.midX - size.width / 2, pet.minY - gap - size.height)
+        }
+        let frame = NSRect(x: min(max(x, bounds.minX), bounds.maxX - size.width),
+                           y: min(max(y, bounds.minY), bounds.maxY - size.height),
+                           width: size.width, height: size.height)
+        let panelFrame = showingSessions ? frame : bubble.panelFrame(for: frame, pointingAt: pet)
+        if cardPanel.frame != panelFrame { cardPanel.setFrame(panelFrame, display: true) }
+    }
+
+    private func setSessionsShown(_ value: Bool) {
+        guard showingSessions != value else { return }
+        showingSessions = value
+        if value {
+            reportVisibleMessage()
+            list.update(sessions.sessions, connected: sessions.connected, resetScroll: true)
+        }
+        refreshWindows()
+    }
+
+    // The desktop URL only raises DSH. The plugin must select the requested ID
+    // and acknowledge our click first; a passive update can never take focus.
+    private func raiseHarness() {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.deepseek.dsh").first,
+              let url = app.bundleURL, let link = URL(string: "dsh://open") else {
+            navigationFailed()
+            return
+        }
+        setSessionsShown(false)
+        NSWorkspace.shared.open([link], withApplicationAt: url, configuration: .init()) { [weak self] _, error in
+            if error != nil { Task { @MainActor in self?.navigationFailed() } }
+        }
+    }
+
+    private func navigationFailed() {
+        let id = "pet.dsh.navigation"
+        center.upsert(id: id, kind: .info, source: "DeepSeek Harness",
+                      text: "未能打开会话。请确认 DSH 已连接，再点鲸鱼娘重试。")
+        selectedID = id
+        if showingSessions { setSessionsShown(false) } else { refreshWindows() }
+    }
+
+    private func sessionsChanged() {
+        let rows = sessions.sessions
+        badge.update(rows)
+        let counts = SessionPhase.allCases.compactMap { phase -> String? in
+            let n = rows.count { $0.phase == phase }
+            return n == 0 ? nil : "\(n) 个\(phase.badge.title)"
+        }
+        let summary = rows.isEmpty ? (sessions.connected ? "当前空闲" : "DSH 未连接") : counts.joined(separator: " · ")
+        dragView.toolTip = "单击查看会话，拖动调整位置\n\(summary)"
+        dragView.setAccessibilityHelp(dragView.toolTip)
+        bubble.openingID = sessions.openingID
+        list.openingID = sessions.openingID
+        guard showingSessions else { return }
+        list.update(sessions.sessions, connected: sessions.connected)
+        positionCard()
+    }
+
+    private func messagesChanged() {
+        let next = center.messages
+        // Only a promotion or a new urgent message may interrupt manual paging.
+        // A question must not replace a visible approval, even during a snapshot refresh.
+        let previous = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, priority($0)) })
+        let promoted = next.first { priority($0) > previous[$0.id, default: 0] }
+        if let selected = next.first(where: { $0.id == selectedID }) {
+            let rank = priority(selected)
+            if previous[selected.id, default: 0] > rank, let first = next.first, priority(first) > rank {
+                selectedID = first.id
+            } else if let promoted, priority(promoted) >= rank {
+                selectedID = promoted.id
+            }
+        } else {
+            selectedID = next.first?.id
+        }
+        messages = next
+        if !showingSessions { refreshWindows() }
+    }
+
+    private func priority(_ message: PetMessage) -> Int {
+        if message.session?.phase == .approval { return 2 }
+        return message.kind == .waiting || message.kind == .error ? 1 : 0
+    }
+
+    private func navigate(by step: Int) {
+        guard messages.count > 1, let index = messages.firstIndex(where: { $0.id == selectedID }) else { return }
+        selectedID = messages[(index + step + messages.count) % messages.count].id
+        refreshWindows()
+    }
+
+    private func refreshWindows() {
+        let showPet = shown && screen != nil
+        if showPet, !petPanel.isVisible { petPanel.orderFrontRegardless() }
+        updateRendering()
+        guard showPet else {
+            setCardShown(false, immediately: true)
+            petPanel.orderOut(nil)
+            return
+        }
+        if !showingSessions {
+            guard let index = messages.firstIndex(where: { $0.id == selectedID }) else {
+                setCardShown(false)
+                return
+            }
+            bubble.update(messages[index], position: index + 1, total: messages.count)
+        }
+        let content: NSView = showingSessions ? list : bubble
+        if cardPanel.contentView !== content { cardPanel.contentView = content }
+        positionCard()
+        setCardShown(true)
+    }
+
+    private func setCardShown(_ value: Bool, immediately: Bool = false) {
+        guard cardShown != value || (immediately && cardPanel.isVisible) else {
+            reportVisibleMessage()
+            return
+        }
+        cardShown = value
+        cardReady = false
+        transition += 1
+        let current = transition
+        cardPanel.ignoresMouseEvents = true
+        if value, !cardPanel.isVisible {
+            cardPanel.alphaValue = 0
+            cardPanel.orderFrontRegardless()
+        }
+        reportVisibleMessage()
+        let finish = { [weak self] in
+            guard let self, transition == current else { return }
+            if value {
+                cardReady = true
+                cardPanel.ignoresMouseEvents = false
+            } else {
+                cardPanel.orderOut(nil)
+            }
+            reportVisibleMessage()
+        }
+        let alpha: CGFloat = value ? 1 : 0
+        if immediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            cardPanel.alphaValue = alpha
+            finish()
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = value ? 0.18 : 0.14
+                cardPanel.animator().alphaValue = alpha
+            } completionHandler: {
+                finish()
+            }
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if (notification.object as? NSWindow) === petPanel {
+            updateRendering()
+        } else {
+            reportVisibleMessage()
+        }
+    }
+
+    private func updateRendering() {
+        let visible = shown && screen != nil && petPanel.isVisible && petPanel.occlusionState.contains(.visible)
+        guard rendering != visible else { return }
+        rendering = visible
+        avatar.setRenderingEnabled(visible)
+        badge.setRenderingEnabled(visible)
+    }
+
+    private func reportVisibleMessage() {
+        let visible = !showingSessions && cardReady && cardPanel.isVisible && cardPanel.occlusionState.contains(.visible)
+        let id = visible ? selectedID : nil
+        guard reportedID != id else { return }
+        reportedID = id
+        center.setVisibleID(id)
+    }
+}
