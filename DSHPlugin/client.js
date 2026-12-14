@@ -116,7 +116,8 @@ window.__ModuleLoader__.load({
           if (archived.has(id)) continue
           const state = status.get(id)
           const interaction = state?.pendingInteraction
-          const pending = interaction?.review === undefined ? interaction : undefined
+          const settled = interaction?.kind === 'approval' && interaction.answerable === false
+          const pending = !settled && interaction?.review === undefined ? interaction : undefined
           const old = previous.get(id)
           const main = row.retainedBy?.mainView > 0
           const count = runningDescendants(id, children, list.byId, status)
@@ -142,17 +143,24 @@ window.__ModuleLoader__.load({
           } else if (state?.completionUnread || hadChildren || (main && old?.running) || old?.localEnd === view) {
             phase = 'ended'
           } else continue
-          // Never send the interaction itself, its key, paths, or any part of the conversation.
-          const same = phase === old?.phase && old.key === pending?.key
+          // A plan, a question with approval intent and an actual tool approval
+          // share the orange badge. Only the last can ever be a review candidate.
+          const tool = pending?.kind === 'approval' && pending.sessionId === id && pending.answerable === true
+            && typeof pending.answer === 'function' && typeof pending.callId === 'string'
+            && typeof pending.toolName === 'string' ? pending : undefined
+          const same = phase === old?.phase && old.key === pending?.key && old.tool === tool
+            && (!tool || old.connection === connection)
           const event = same ? old.event : crypto.randomUUID()
           // DSH may have read the root before its last child finished. Keep a
           // Pet-only end until the view changes or DSH supplies its own mark.
           const localEnd = phase === 'ended' && !state?.completionUnread ? view : undefined
           const title = label(row.title || '未命名会话', 96)
-          current.set(id, { phase, event, running, hadChildren, localEnd, title, key: pending?.key })
+          current.set(id, { phase, event, running, hadChildren, localEnd, title, key: pending?.key, tool, connection })
           const workspace = names.get(id) || row.cwd?.split('/').filter(Boolean).pop() || '未分组'
           const prefix = count ? `${count} 个子智能体${pending ? '运行中' : ''} · ` : ''
-          rows.push({ id, phase, event, workspace: label(workspace, 48), title: prefix ? label(prefix + title, 96) : title })
+          rows.push({ id, phase, event, workspace: label(workspace, 48), title: prefix ? label(prefix + title, 96) : title,
+            // Only the authenticated Host sees these two identifiers, never the prompt or arguments.
+            candidate: tool && { name: tool.toolName, call: tool.callId } })
         }
         for (const id of settling.keys()) {
           if (!current.has(id)) cancelEnd(id)
@@ -167,7 +175,7 @@ window.__ModuleLoader__.load({
         const row = ctx.sessions.list.getSnapshot().byId[id]
         const spaces = ctx.workspaces.list.getSnapshot()
         if (expires > Date.now() && previous.has(id) && row?.origin !== 'subagent'
-            && !spaces.archivedSessionIds.includes(id) && (row || spaces.items.some(space => space.sessionIds.includes(id)))) {
+            && !new Set(spaces.archivedSessionIds).has(id) && (row || spaces.items.some(space => space.sessionIds.includes(id)))) {
           try {
             ctx.uiWorkspace.openSession(id)
             opened = ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView > 0
@@ -179,7 +187,28 @@ window.__ModuleLoader__.load({
         }
         return { request, opened }
       }
-      return { snapshot, navigate, clearEnds }
+      // A queued notification is not authority: only the immediately claimed,
+      // Host-verified one-shot policy can settle the original presentation.
+      async function submit({ id, event, request, expires, call, name }) {
+        const item = previous.get(id)
+        const tool = item?.tool
+        const live = ctx.uiSession.sessionStatus.getSnapshot().get(id)?.pendingInteraction
+        const row = ctx.sessions.list.getSnapshot().byId[id]
+        let submitted = false
+        if (tool && live === tool && item.event === event && item.key === tool.key
+            && item.connection === ctx.connection.generation.getSnapshot() && row && row.origin !== 'subagent'
+            && !new Set(ctx.workspaces.list.getSnapshot().archivedSessionIds).has(id)
+            && tool.sessionId === id && tool.callId === call && tool.toolName === name
+            && tool.kind === 'approval' && tool.review === undefined && tool.answerable === true
+            && Number.isSafeInteger(expires) && expires > Date.now() && expires <= Date.now() + 2000) {
+          try {
+            await tool.answer('allowed-once')
+            submitted = true
+          } catch { /* The user or the Host already settled this exact request. */ }
+        }
+        return { request, submitted }
+      }
+      return { snapshot, navigate, submit, clearEnds }
     }
 
     function label(value, limit) {
@@ -189,14 +218,14 @@ window.__ModuleLoader__.load({
 
     function connect(ctx) {
       const model = tracker(ctx, schedule)
-      let stopped = false, scheduled = false, revision = 0
+      let stopped = false, scheduled = false, submitting = false, revision = 0
       let active, timer, previousBody, receipt
       const page = crypto.randomUUID()
       // The outstanding POST is also the return path for a click. A state change
       // replaces the wait immediately. No repeated Session reads over the wire.
       async function sync() {
         scheduled = false
-        if (stopped) return
+        if (stopped || submitting) return
         const sessions = model.snapshot()
         if (!sessions) {
           active?.abort()
@@ -212,14 +241,30 @@ window.__ModuleLoader__.load({
         try {
           const response = await fetch('/api/whale-pet/sync', {
             method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ page, revision: ++revision, sessions, receipt }),
+            body: JSON.stringify({ page, revision: ++revision, sessions, receipt, reviewProtocol: 1 }),
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
           })
           if (!response.ok) throw new Error('Bridge unavailable')
           const command = await response.json()
           if (stopped || active !== controller) return
+          if (command.request && receipt?.request !== command.request) {
+            if (command.ready === true) {
+              const claimed = await fetch('/api/whale-pet/sync', {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ page, claim: command.request, event: command.event }),
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1500)]),
+              })
+              const grant = claimed.ok ? await claimed.json() : undefined
+              if (stopped || active !== controller) return
+              if (grant?.once === true && grant.request === command.request && grant.event === command.event) {
+                // Include the receipt in the same snapshot as the settlement.
+                submitting = true
+                try { receipt = await model.submit(grant) } finally { submitting = false }
+              }
+            } else if (command.once === undefined) receipt = model.navigate(command)
+          }
+          if (stopped || active !== controller) { if (!stopped) schedule(); return }
           active = undefined
-          if (command.request && receipt?.request !== command.request) receipt = model.navigate(command)
           schedule()
         } catch {
           if (stopped || active !== controller) return

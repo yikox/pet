@@ -1,7 +1,7 @@
 {
   "name": "@local/whale-pet",
-  "version": "0.4.0",
-  "description": "Local session notifications and navigation for Pet on macOS",
+  "version": "0.5.0",
+  "description": "Session reminders, navigation and optional approval assistance for Pet on macOS",
   "private": true,
   "type": "module",
   "exports": {
@@ -10,7 +10,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "files": ["index.js", "client.js", "approval.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

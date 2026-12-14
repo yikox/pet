@@ -30,7 +30,13 @@ final class CodexSessions {
         watchers.values.forEach { $0.cancel() }
     }
 
-    func receive(_ event: CodexEvent) {
+    func running(_ event: CodexEvent) -> Bool {
+        entries.contains { $0.key.id == event.id && $0.key.turn == event.turn &&
+            $0.row.phase == .running && $0.row.workspace == event.workspace &&
+            $0.owner == event.owner && $0.owner != nil }
+    }
+
+    func receive(_ event: CodexEvent, note: String? = nil) {
         guard event.valid else { return }
         let index = entries.firstIndex { $0.key.id == event.id }
         let old = index.map { entries[$0] }
@@ -71,7 +77,7 @@ final class CodexSessions {
         let deadline = ContinuousClock.now.advanced(by: .seconds(phase == .ended ? 1800 : 3600))
         if let index, let old, old.key == key {
             if old.row.phase == .ended { return }
-            if old.row.phase == phase && old.owner == event.owner {
+            if old.row.phase == phase && old.owner == event.owner && old.row.approvalNote == note {
                 entries[index].expires = deadline
                 return
             }
@@ -80,7 +86,7 @@ final class CodexSessions {
         // Prefer the workspace from the start of this turn when available.
         let workspace = old.flatMap { $0.key == key ? $0.row.workspace : nil } ?? event.workspace
         let row = AgentSession(source: .codex, id: event.id, workspace: workspace,
-                               title: "本地会话 · \(event.id.suffix(8))", phase: phase, event: UUID())
+                               title: "本地会话 · \(event.id.suffix(8))", phase: phase, event: UUID(), approvalNote: note)
         let entry = Entry(key: key, row: row, owner: event.owner, expires: deadline)
         if let index { entries.remove(at: index) }
         entries.insert(entry, at: 0)

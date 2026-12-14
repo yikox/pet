@@ -71,12 +71,12 @@ func readHook<Input: Decodable>(_ type: Input.Type) -> Input? {
 }
 
 private func run(_ arguments: [String]) -> Int32 {
-    if arguments == ["antigravity-hook"] {
-        AntigravityHook.forward()
+    if arguments == ["antigravity-hook"] || arguments == ["antigravity-review"] {
+        AntigravityHook.forward(review: arguments[0] == "antigravity-review")
         return 0
     }
-    if arguments == ["codex-hook"] {
-        CodexHook.forward()
+    if arguments == ["codex-hook"] || arguments == ["codex-review"] {
+        CodexHook.forward(review: arguments[0] == "codex-review")
         return 0 // A missing desktop pet must never affect the Codex turn.
     }
     if arguments == ["--help"] || arguments == ["-h"] {

@@ -231,6 +231,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         _ = add("选择 Live2D 模型…", #selector(chooseModel))
         _ = add("使用内置形象", #selector(useDefaultAvatar))
         menu.addItem(.separator())
+        _ = add("AI 辅助审批…", #selector(manageApprovals))
         _ = add("Codex 会话提醒…", #selector(manageCodex))
         _ = add("Antigravity 会话提醒…", #selector(manageAntigravity))
         _ = add("预览等待提醒", #selector(showExample))
@@ -333,11 +334,18 @@ final class PetDesktop: NSObject, NSWindowDelegate {
         avatar.chooseModel()
     }
     @objc private func useDefaultAvatar() { avatar.useDefaultAvatar() }
+    @objc private func manageApprovals() { sessions.approvalSettings.show() }
     @objc private func manageCodex() {
-        if CodexHookSettings.manage() { sessions.codex.clear() }
+        if CodexHookSettings.manage() {
+            sessions.codex.clear()
+            sessions.approvalSettings.integrationRemoved(.codex)
+        }
     }
     @objc private func manageAntigravity() {
-        if AntigravityPluginSettings.manage() { sessions.antigravity.clear() }
+        if AntigravityPluginSettings.manage() {
+            sessions.antigravity.clear()
+            sessions.approvalSettings.integrationRemoved(.antigravity)
+        }
     }
     @objc private func showExample() {
         setShown(true)
@@ -486,6 +494,7 @@ final class PetDesktop: NSObject, NSWindowDelegate {
 
     private func sessionsChanged() {
         let rows = sessions.sessions
+        sessions.approvalSettings.connection = sessions.approvalConnected ? .ready : (sessions.connected ? .reminders : .offline)
         badge.update(rows)
         let counts = SessionPhase.allCases.compactMap { phase -> String? in
             let n = rows.count { $0.phase == phase }

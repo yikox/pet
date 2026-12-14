@@ -10,6 +10,7 @@ enum MessageRequest: Codable {
     case connectDSH
     case codex(CodexEvent)
     case antigravity(AntigravityEvent)
+    case review(HookReview)
 
     var rejection: MessageRejection? {
         switch self {
@@ -25,6 +26,8 @@ enum MessageRequest: Codable {
             return event.valid ? nil : .malformed
         case let .antigravity(event):
             return event.valid ? nil : .malformed
+        case let .review(review):
+            return review.valid ? nil : .malformed
         case .connectDSH:
             return nil
         }
@@ -40,6 +43,7 @@ enum MessageRequest: Codable {
 enum MessageReply: Codable {
     case accepted
     case rejected(MessageRejection)
+    case allowOnce(UUID)
 }
 
 enum MessageRejection: String, Codable, LocalizedError {

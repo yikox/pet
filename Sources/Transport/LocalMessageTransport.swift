@@ -111,6 +111,23 @@ enum LocalMessageTransport {
     }
 
     static func sendRequest(_ request: MessageRequest, timeout: DispatchTimeInterval = LocalMessageTransport.timeout) throws {
+        switch try exchange(request, timeout: timeout) {
+        case .accepted: return
+        case let .rejected(error): throw error
+        case .allowOnce: throw LocalMessageError.invalidFrame
+        }
+    }
+
+    static func review(_ request: HookReview) throws -> Bool {
+        // Leave time for local revalidation before the host's 12-second limit.
+        switch try exchange(.review(request), timeout: .seconds(10)) {
+        case .accepted: return false
+        case .allowOnce(let id) where id == request.request: return true
+        default: throw LocalMessageError.invalidFrame
+        }
+    }
+
+    private static func exchange(_ request: MessageRequest, timeout: DispatchTimeInterval) throws -> MessageReply {
         if let rejection = request.rejection { throw rejection }
         let endpoint = try LocalMessageEndpoint()
         try endpoint.verifyDirectory()
@@ -131,11 +148,9 @@ enum LocalMessageTransport {
             if code != 0 { throw LocalMessageError.system("Connect to Pet", code) }
         }
         try verifyPeer(fd)
+        if case .review = request, !HookReview.sibling("Pet", on: fd) { throw LocalMessageError.wrongPeer }
         try send(request, to: fd, until: deadline)
-        switch try receive(MessageReply.self, from: fd, until: deadline) {
-        case .accepted: return
-        case let .rejected(error): throw error
-        }
+        return try receive(MessageReply.self, from: fd, until: deadline)
     }
 
     static func send<T: Encodable>(_ value: T, to fd: Int32, until deadline: DispatchTime) throws {

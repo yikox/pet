@@ -6,6 +6,7 @@ import Foundation
 final class MessageServer {
     private let center: MessageCenter
     private let sessions: SessionCenter
+    private let writes = DispatchQueue(label: "local.pet.dsh.writes", qos: .userInitiated)
     private var listener: Listener?
 
     init(center: MessageCenter, sessions: SessionCenter) {
@@ -27,6 +28,7 @@ final class MessageServer {
     func stop() {
         let running = listener
         listener = nil
+        sessions.hooks.disconnect()
         sessions.disconnect()
         running?.stop()
     }
@@ -59,6 +61,11 @@ final class MessageServer {
         let deadline = DispatchTime.now() + LocalMessageTransport.timeout
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let request = Result { try LocalMessageTransport.receive(MessageRequest.self, from: fd, until: deadline) }
+            let trusted = (try? request.get()).map { value in
+                if case .connectDSH = value { return DSHApprovals.trustedPeer(fd) }
+                if case .review = value { return HookReview.sibling("petctl", on: fd) }
+                return false
+            } ?? false
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.listener === running, DispatchTime.now() < deadline else {
                     running.closeClient(fd)
@@ -68,7 +75,11 @@ final class MessageServer {
                 do {
                     let value = try request.get()
                     if case .connectDSH = value {
-                        self.attachSessions(fd, on: running)
+                        self.attachSessions(fd, on: running, trusted: trusted)
+                        return
+                    }
+                    if case .review(let review) = value, trusted, review.valid {
+                        self.review(review, from: fd, on: running)
                         return
                     }
                     reply = self.apply(value)
@@ -98,27 +109,51 @@ final class MessageServer {
             sessions.codex.receive(event)
         case let .antigravity(event):
             sessions.antigravity.receive(event)
-        case .connectDSH:
-            return .rejected(.malformed) // Stream upgrades are handled before one-shot requests.
+        case .connectDSH, .review:
+            return .rejected(.malformed) // Not ordinary notification requests.
         }
         return .accepted
     }
 
+    private func review(_ request: HookReview, from fd: Int32, on running: Listener) {
+        // A synchronous hook never sends a second frame. EOF or extra input
+        // invalidates the request while the model is working.
+        let watch = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        watch.setEventHandler { [weak self] in self?.sessions.hooks.disconnect(request.request) }
+        watch.setCancelHandler { running.closeClient(fd) }
+        watch.resume()
+        sessions.hooks.start(request) { [weak self] grant in
+            defer { watch.cancel() }
+            var byte: UInt8 = 0
+            guard self?.listener === running, Darwin.recv(fd, &byte, 1, MSG_PEEK) < 0, errno == EWOULDBLOCK else {
+                return false
+            }
+            // Commit the tiny reply on the same queue as revocation. The fd is
+            // nonblocking; never queue a grant behind another client's writes.
+            let reply: MessageReply = grant ? .allowOnce(request.request) : .accepted
+            do { try LocalMessageTransport.send(reply, to: fd, until: .now() + .milliseconds(2)); return true }
+            catch { return false }
+        }
+    }
+
     // The DSH plugin keeps one private, bidirectional stream. Snapshots double as
     // heartbeats; wait off-main and do not enqueue another until this one is applied.
-    private func attachSessions(_ fd: Int32, on running: Listener) {
+    private func attachSessions(_ fd: Int32, on running: Listener, trusted: Bool) {
         guard sessions.send == nil else { running.closeClient(fd); return }
-        sessions.send = { request in
+        sessions.send = { [writes] request in
             // A concurrent EOF may release the reader's descriptor before send runs.
             let writer = fcntl(fd, F_DUPFD_CLOEXEC, 0)
             guard writer >= 0 else { Darwin.shutdown(fd, SHUT_RDWR); return }
-            DispatchQueue.global(qos: .userInitiated).async {
+            // Approval and navigation frames can arrive together. Do not
+            // interleave one frame's length with another frame's payload.
+            writes.async {
                 defer { Darwin.close(writer) }
                 do {
                     try LocalMessageTransport.send(request, to: writer, until: .now() + LocalMessageTransport.timeout)
                 } catch { Darwin.shutdown(writer, SHUT_RDWR) }
             }
         }
+        if trusted { sessions.approvals.send = sessions.send }
         readSnapshot(fd, on: running)
     }
 

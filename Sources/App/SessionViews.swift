@@ -322,7 +322,15 @@ private final class SessionRow: CardButton {
     func update(_ session: AgentSession, opening: Bool) {
         self.session = session
         color = session.phase.dot
-        phase.stringValue = opening ? "正在打开…" : session.phase.badge.title
+        if opening { phase.stringValue = "正在打开…" }
+        else if session.holdingReminder { phase.stringValue = "AI 核验中" }
+        else if let note = session.approvalNote {
+            if session.source == .codex {
+                phase.stringValue = note.hasPrefix("AI 建议通过") ? "AI 建议通过" : "交回 Codex"
+            } else {
+                phase.stringValue = note.hasPrefix("AI 建议通过") ? "AI 建议通过 · 待确认" : "需人工审批"
+            }
+        } else { phase.stringValue = session.phase.badge.title }
         phase.textColor = session.phase.badge.color
         workspace.stringValue = session.contextLabel
         name.stringValue = session.title
@@ -330,7 +338,7 @@ private final class SessionRow: CardButton {
         arrow.isHidden = appOnly
         appAction.isHidden = !appOnly
         let summary = "\(workspace.stringValue) · \(session.title)"
-        let help = appOnly ? AntigravityOpenAction.help : nil
+        let help = appOnly ? AntigravityOpenAction.help : session.approvalNote
         toolTip = help.map { "\(summary)\n\($0)" } ?? summary
         let action = appOnly ? AntigravityOpenAction.label : "打开会话"
         setAccessibilityLabel("\(phase.stringValue)，\(workspace.stringValue)，\(session.title)，\(action)")

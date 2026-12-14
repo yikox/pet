@@ -1,7 +1,11 @@
 import Foundation
 
 private struct AntigravityInput: Decodable {
-    struct Tool: Decodable { let name: String }
+    struct Tool: Decodable {
+        let name: String
+        let id: String?
+        let args: HookArguments?
+    }
 
     let hookEventName: String
     let conversationId: UUID
@@ -15,15 +19,17 @@ private struct AntigravityInput: Decodable {
     let fullyIdle: Bool?
     let terminationReason: String?
 
-    var event: AntigravityEvent? {
+    var desktopRoot: Bool {
         // App, IDE and CLI share plugins. Match the documented App path in the
         // payload only; never open either path or send it to the pet.
         let directory = "/.gemini/antigravity/brain/" + conversationId.uuidString.lowercased()
-        guard rootConversationId == conversationId,
-              artifactDirectoryPath?.lowercased().hasSuffix(directory) == true ||
-              transcriptPath?.lowercased().hasSuffix(directory + "/.system_generated/logs/transcript.jsonl") == true
-        else { return nil }
+        return rootConversationId == conversationId &&
+            (artifactDirectoryPath?.lowercased().hasSuffix(directory) == true ||
+             transcriptPath?.lowercased().hasSuffix(directory + "/.system_generated/logs/transcript.jsonl") == true)
+    }
 
+    var event: AntigravityEvent? {
+        guard desktopRoot else { return nil }
         let kind: AntigravityEvent.Kind
         switch hookEventName {
         case "PreInvocation": kind = .running
@@ -47,8 +53,20 @@ private struct AntigravityInput: Decodable {
 }
 
 enum AntigravityHook {
-    static func forward() {
+    static func forward(review: Bool) {
         let input = readHook(AntigravityInput.self)
+        if review {
+            guard let input, input.desktopRoot, input.hookEventName == "PreToolUse",
+                  let call = input.toolCall, let id = call.id, let args = call.args,
+                  let step = input.stepIdx, let roots = input.workspacePaths, !roots.isEmpty,
+                  call.name == "read_file" || call.name == "run_command" else { print("{}"); return }
+            let origin = HookReview.Origin.antigravity(id: input.conversationId, call: id, step: step)
+            let grant = HookInspection.decide(origin) {
+                args.antigravity(tool: call.name, roots: roots, cwd: input.cwd)
+            }
+            print(grant == true ? #"{"decision":"auto_approve"}"# : "{}")
+            return
+        }
         if let event = input?.event {
             try? LocalMessageTransport.sendRequest(.antigravity(event), timeout: .milliseconds(150))
         }

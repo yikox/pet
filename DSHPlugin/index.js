@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { approvalBridge } from './approval.js'
 
 export const inject = ['connection']
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
@@ -20,7 +21,11 @@ function rowsOf(items) {
         || typeof title !== 'string' || !title || Buffer.byteLength(title) > 512
         || typeof workspace !== 'string' || Buffer.byteLength(workspace) > 256
         || ids.has(id) || events.has(event.toLowerCase())) return
-    rows.push({ id, title, workspace, phase, event })
+    const candidate = item.candidate
+    const reviewable = phase === 'approval' && typeof candidate?.call === 'string'
+      && candidate.call.length > 0 && candidate.call.length <= 256
+      && typeof candidate.name === 'string' && /^[a-zA-Z0-9_.-]{1,100}$/.test(candidate.name)
+    rows.push({ id, title, workspace, phase, event, reviewable: reviewable || undefined })
     ids.add(id)
     events.add(event.toLowerCase())
   }
@@ -39,7 +44,7 @@ function frame(value) {
 
 // Pet owns the socket and verifies the peer UID. Connect only inside the current
 // macOS user's private directory, not a TMPDIR inherited from a tool invocation.
-function petLink(directory, onOpen) {
+function petLink(directory, onCommand, onDisconnect) {
   let socket, connecting = false, retry, latest
   let delay = 250
   const path = join(directory, 'messages.sock')
@@ -72,9 +77,11 @@ function petLink(directory, onOpen) {
           if (!size || size > 2048) return stream.destroy()
           if (buffer.length < size + 4) break
           try {
-            const { request, id } = JSON.parse(buffer.subarray(4, size + 4).toString())
+            const command = JSON.parse(buffer.subarray(4, size + 4).toString())
+            const { request, id } = command
             if (typeof request !== 'string' || !uuid.test(request) || typeof id !== 'string') return stream.destroy()
-            onOpen({ request, id, expires: Date.now() + 4000 })
+            if (command.event !== undefined && (typeof command.event !== 'string' || !uuid.test(command.event))) return stream.destroy()
+            onCommand(command)
           } catch { return stream.destroy() }
           buffer = buffer.subarray(4 + size)
         }
@@ -83,6 +90,7 @@ function petLink(directory, onOpen) {
       stream.on('close', () => {
         if (socket !== stream) return
         socket = undefined
+        onDisconnect()
         reconnect()
       })
     } catch { /* Pet may not be running. */ }
@@ -92,6 +100,10 @@ function petLink(directory, onOpen) {
     }
   }
   return {
+    report(snapshot) {
+      // A review result is not a snapshot to replay after reconnection.
+      if (socket && !socket.connecting && !socket.destroyed && socket.writableLength < 256 * 1024) socket.write(frame(snapshot))
+    },
     send(snapshot) {
       latest = frame(snapshot)
       if (!socket) { if (!retry) void connect(); return }
@@ -113,17 +125,23 @@ export async function apply(ctx) {
   const { stdout } = await promisify(execFile)('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { timeout: 2000 })
   const directory = join(stdout.trim(), 'pet-messages-v1')
   let page, revision, waiting, pending, expire, closed = false
-  let sessions = []
+  let sessions = [], reviewProtocol
+  const delivered = new Map()
+  const reviews = approvalBridge(ctx, review => link.report({ sessions, review, reviewProtocol }),
+    notice => !!waiting?.(notice))
   const link = petLink(directory, command => {
     if (!sessions.some(row => row.id === command.id)) return
-    pending = command
+    if (command.event !== undefined) { void reviews.handle(command); return }
+    pending = { id: command.id, request: command.request, expires: Date.now() + 4000 }
     waiting?.()
-  })
+  }, () => { reviews.disconnect(); delivered.clear() })
 
   function reset() {
     clearTimeout(expire)
     pending = undefined
     sessions = []
+    reviews.update(new Map())
+    delivered.clear()
     waiting?.()
     link.close()
   }
@@ -134,37 +152,67 @@ export async function apply(ctx) {
     path: '/api/whale-pet/sync', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
       const payload = await request.json().catch(() => null)
+      if (payload?.claim !== undefined) {
+        if (closed || !page || page !== payload.page || request.signal.aborted || typeof payload.event !== 'string'
+            || !uuid.test(payload.event) || typeof payload.claim !== 'string' || !uuid.test(payload.claim)) {
+          return new Response(null, { status: 409 })
+        }
+        const grant = await reviews.claim(payload.event, payload.claim)
+        if (!grant || closed || page !== payload.page || request.signal.aborted) return new Response(null, { status: 409 })
+        delivered.set(grant.request, grant.expires)
+        return Response.json(grant)
+      }
       const rows = rowsOf(payload?.sessions)
       if (!rows || typeof payload.page !== 'string' || !uuid.test(payload.page)
           || !Number.isSafeInteger(payload.revision)) return new Response(null, { status: 400 })
       if (closed || request.signal.aborted || (page === payload.page && revision >= payload.revision)) {
         return new Response(null, { status: 409 })
       }
-      if (page !== payload.page) pending = undefined
+      if (page !== payload.page) {
+        pending = undefined
+        reviews.disconnect()
+        delivered.clear()
+      }
       page = payload.page
       revision = payload.revision
       sessions = rows
+      reviewProtocol = payload.reviewProtocol === 1 ? 1 : undefined
+      const candidates = new Map()
+      const byId = new Map(payload.sessions.map(item => [item.id, item]))
+      for (const { id, event, reviewable } of rows) {
+        if (reviewable && reviewProtocol) {
+          const { call, name } = byId.get(id).candidate
+          candidates.set(event.toLowerCase(), { id, call, name })
+        }
+      }
+      reviews.update(candidates)
+      for (const [key, expires] of delivered) if (expires < Date.now()) delivered.delete(key)
+      if (delivered.delete(payload.receipt?.request)) {
+        link.report({ sessions, reviewProtocol, review: { request: payload.receipt.request, submitted: payload.receipt.submitted === true } })
+      }
       let receipt
       if (pending && pending.request === payload.receipt?.request) {
         receipt = { request: pending.request, opened: payload.receipt.opened === true }
         pending = undefined
       }
       if (pending?.expires <= Date.now()) pending = undefined
-      link.send({ sessions, receipt })
+      link.send({ sessions, receipt, reviewProtocol })
       clearTimeout(expire)
       expire = setTimeout(reset, 45000)
       waiting?.()
       if (pending) return Response.json(pending)
       return new Promise(resolve => {
-        function finish() {
+        function finish(command) {
           clearTimeout(timer)
-          request.signal.removeEventListener('abort', finish)
+          request.signal.removeEventListener('abort', abort)
           waiting = undefined
-          resolve(Response.json(pending ?? {}))
+          resolve(Response.json(command ?? pending ?? {}))
+          return !request.signal.aborted
         }
+        const abort = () => finish()
         const timer = setTimeout(finish, 18000)
         waiting = finish
-        request.signal.addEventListener('abort', finish, { once: true })
+        request.signal.addEventListener('abort', abort, { once: true })
       })
     },
   })

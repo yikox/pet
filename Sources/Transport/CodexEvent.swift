@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-// This is the entire Codex wire payload. Hook input may contain private text;
-// it must never be serialized, forwarded wholesale, or written to a log.
+// Only metadata crosses the reminder channel. Synchronous reviews attach a
+// separate, closed summary, never the original hook input or arguments.
 struct CodexEvent: Codable {
     enum Kind: String, Codable {
         case running, approval, question, stopped, failed, interrupted, closed
