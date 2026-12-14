@@ -1,32 +1,137 @@
 window.__ModuleLoader__.load({
   id: '@local/whale-pet',
   factory() {
-    // DSH owns both pending interactions and acknowledgement of background turns.
-    // Only track the current view's stop edge locally: DSH considers it already read.
-    function tracker(ctx) {
+    const handoffMs = 400
+    const reconnectMs = 3000
+
+    function subagentChildren(list, archived) {
+      const parents = new Map()
+      const external = new Set()
+      for (const [id, row] of Object.entries(list.byId)) {
+        if (row.origin === 'subagent' && row.parentId) parents.set(id, row.parentId)
+      }
+      // Catalogs can arrive before summaries. A summary still owns its lineage,
+      // and an ordinary (including side) Session is never an attached child.
+      for (const [parentId, projection] of Object.entries(list.projectionsBySession ?? {})) {
+        for (const child of projection.values.subagentCatalog ?? []) {
+          const row = list.byId[child.id]
+          if (row && (row.origin !== 'subagent' || (row.parentId && row.parentId !== parentId))) continue
+          if (child.mode === 'external') external.add(child.id)
+          else if (!parents.has(child.id)) parents.set(child.id, parentId)
+        }
+      }
+      const children = new Map()
+      for (const [id, parent] of parents) {
+        if (archived.has(id) || external.has(id)) continue
+        if (!children.has(parent)) children.set(parent, [])
+        children.get(parent).push(id)
+      }
+      return children
+    }
+
+    function* mainSessions(list, names, children, previous) {
+      for (const id of list.ids) {
+        const row = list.byId[id]
+        if (row && row.origin !== 'subagent') yield row
+      }
+      // DSH can unload a main session while a descendant keeps running.
+      // Only retain a known root with both workspace and child membership.
+      for (const [id, old] of previous) {
+        if (!list.byId[id] && names.has(id) && children.has(id)) {
+          yield { id, title: old.title, running: false }
+        }
+      }
+    }
+
+    function runningDescendants(id, children, byId, status) {
+      // Each child has one parent, so only a link back to the root could loop.
+      const direct = children.get(id)
+      if (!direct) return 0
+      const stack = direct.slice()
+      let count = 0
+      while (stack.length) {
+        const child = stack.pop()
+        if (child === id) continue
+        if ((status.get(child)?.running ?? byId[child]?.running) === true) count++
+        for (const next of children.get(child) ?? []) stack.push(next)
+      }
+      return count
+    }
+
+    // DSH owns pending interactions and reading marks. Pet additionally tracks
+    // stops that DSH has already read or that happened after the root stopped.
+    function tracker(ctx, schedule) {
       let previous = new Map()
-      let acknowledged
+      let acknowledged, generation
+      let reconnectUntil = 0
+      const settling = new Map()
+
+      function cancelEnd(id) {
+        clearTimeout(settling.get(id))
+        settling.delete(id)
+      }
+
+      function clearEnds() {
+        for (const id of settling.keys()) cancelEnd(id)
+      }
+
+      function awaitingEnd(id, now) {
+        if (!settling.has(id)) {
+          settling.set(id, setTimeout(() => {
+            settling.set(id, undefined)
+            schedule()
+          }, Math.max(handoffMs, reconnectUntil - now)))
+        }
+        return settling.get(id) !== undefined
+      }
+
       function snapshot() {
         const list = ctx.sessions.list.getSnapshot()
         const spaces = ctx.workspaces.list.getSnapshot()
-        if (list.phase !== 'ready' || spaces.phase !== 'ready' || !ctx.connection.generation.getSnapshot()) return
+        const connection = ctx.connection.generation.getSnapshot()
+        if (list.phase !== 'ready' || spaces.phase !== 'ready' || !connection) {
+          generation = undefined
+          clearEnds()
+          return
+        }
+        const now = Date.now()
+        if (connection !== generation) {
+          // A reconnect clears projection catalogs before refreshing the list,
+          // even though its phase stays ready. Allow time to restore parent links.
+          if (previous.size) reconnectUntil = now + reconnectMs
+          generation = connection
+          clearEnds()
+        }
         const status = ctx.uiSession.sessionStatus.getSnapshot()
         const archived = new Set(spaces.archivedSessionIds)
+        const children = subagentChildren(list, archived)
         const names = new Map()
         for (const space of spaces.items) {
           for (const id of space.sessionIds) names.set(id, space.title)
         }
         const current = new Map()
         const rows = []
-        for (const id of list.ids) {
-          const row = list.byId[id]
-          if (!row || row.origin === 'subagent' || archived.has(id)) continue
+        for (const row of mainSessions(list, names, children, previous)) {
+          const id = row.id
+          if (archived.has(id)) continue
           const state = status.get(id)
           const interaction = state?.pendingInteraction
           const pending = interaction?.review === undefined ? interaction : undefined
-          const running = state?.running ?? row.running
           const old = previous.get(id)
-          const main = row.retainedBy.mainView > 0
+          const main = row.retainedBy?.mainView > 0
+          const count = runningDescendants(id, children, list.byId, status)
+          const hadChildren = count > 0 || (old?.hadChildren === true && old.phase !== 'ended')
+          const active = count > 0 || (state?.running ?? row.running)
+          // The last child can stop just before its parent is woken. Keep the
+          // row running through this gap, but never keep a stale child count.
+          const running = active || (hadChildren && old?.running && awaitingEnd(id, now))
+          if (settling.has(id) && (active || !running)) cancelEnd(id)
+          if (acknowledged?.id === id) {
+            // A delayed unread mark may race the click that opened this local end.
+            if (!pending && !running && now < acknowledged.expires) continue
+            acknowledged = undefined
+          }
+          const view = main ? 'main' : 'background'
           let phase
           if (pending) {
             const approval = pending.kind === 'approval' || pending.kind === 'plan-review'
@@ -34,17 +139,23 @@ window.__ModuleLoader__.load({
             phase = approval ? 'approval' : 'question'
           } else if (running) {
             phase = 'running'
-          } else if (state?.completionUnread || (main && (old?.running || old?.localEnd))) {
+          } else if (state?.completionUnread || hadChildren || (main && old?.running) || old?.localEnd === view) {
             phase = 'ended'
           } else continue
           // Never send the interaction itself, its key, paths, or any part of the conversation.
           const same = phase === old?.phase && old.key === pending?.key
           const event = same ? old.event : crypto.randomUUID()
-          const localEnd = phase === 'ended' && main && !state?.completionUnread
-          if (localEnd && acknowledged === event) continue
-          current.set(id, { phase, event, running, localEnd, key: pending?.key })
+          // DSH may have read the root before its last child finished. Keep a
+          // Pet-only end until the view changes or DSH supplies its own mark.
+          const localEnd = phase === 'ended' && !state?.completionUnread ? view : undefined
+          const title = label(row.title || '未命名会话', 96)
+          current.set(id, { phase, event, running, hadChildren, localEnd, title, key: pending?.key })
           const workspace = names.get(id) || row.cwd?.split('/').filter(Boolean).pop() || '未分组'
-          rows.push({ id, phase, event, workspace: label(workspace, 48), title: label(row.title || '未命名会话', 96) })
+          const prefix = count ? `${count} 个子智能体${pending ? '运行中' : ''} · ` : ''
+          rows.push({ id, phase, event, workspace: label(workspace, 48), title: prefix ? label(prefix + title, 96) : title })
+        }
+        for (const id of settling.keys()) {
+          if (!current.has(id)) cancelEnd(id)
         }
         previous = current
         return rows
@@ -54,17 +165,21 @@ window.__ModuleLoader__.load({
         const { id, request, expires } = command
         let opened = false
         const row = ctx.sessions.list.getSnapshot().byId[id]
-        if (expires > Date.now() && previous.has(id) && row && row.origin !== 'subagent'
-            && !ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id)) {
+        const spaces = ctx.workspaces.list.getSnapshot()
+        if (expires > Date.now() && previous.has(id) && row?.origin !== 'subagent'
+            && !spaces.archivedSessionIds.includes(id) && (row || spaces.items.some(space => space.sessionIds.includes(id)))) {
           try {
             ctx.uiWorkspace.openSession(id)
             opened = ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView > 0
-            if (opened) acknowledged = previous.get(id)?.event
+            if (opened && previous.get(id)?.localEnd) {
+              previous.delete(id)
+              acknowledged = { id, expires }
+            }
           } catch { /* Session was closed or the selection owner went away. */ }
         }
         return { request, opened }
       }
-      return { snapshot, navigate }
+      return { snapshot, navigate, clearEnds }
     }
 
     function label(value, limit) {
@@ -73,7 +188,7 @@ window.__ModuleLoader__.load({
     }
 
     function connect(ctx) {
-      const model = tracker(ctx)
+      const model = tracker(ctx, schedule)
       let stopped = false, scheduled = false, revision = 0
       let active, timer, previousBody, receipt
       const page = crypto.randomUUID()
@@ -123,6 +238,7 @@ window.__ModuleLoader__.load({
       return () => {
         stopped = true
         for (const dispose of off) dispose()
+        model.clearEnds()
         clearTimeout(timer)
         active?.abort()
       }
