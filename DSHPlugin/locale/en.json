@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Whale Girl session alerts",
-    "description": "Click Whale Girl in Pet on macOS to see main sessions and running subagent counts. Select an alert or row to return to DSH. By default only session identifiers, titles, workspace names, status and counts sync locally. If you enable approval assistance in Pet, eligible read-only requests already awaiting a person can send a limited summary to your chosen model. Automatic mode can approve once. No conversation or file contents are sent. Disable to stop syncing."
+    "description": "See main DSH sessions and running subagent counts in Whale Girl on macOS. Select an alert to return to DSH. Reminders stay local by default. If you authorize a model and enable approval assistance in Pet, it can score pending tool requests using a redacted current-turn instruction and operation summary, without full history, file contents, or raw arguments. Assistance suggests by default. Automatic mode can approve locally verified low-risk operations once; referred or unverified requests still require your decision."
   }
 }

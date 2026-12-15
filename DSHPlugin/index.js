@@ -4,13 +4,14 @@ import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { approvalBridge } from './approval.js'
+import { toolName, uuid } from './approval-review.js'
 
 export const inject = ['connection']
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 const order = ['approval', 'question', 'running', 'ended']
+const maxFrame = 128 * 1024
 
 // Copy only the allowed metadata onto the socket, including for malformed clients.
-function rowsOf(items) {
+function rowsOf(items, reviewProtocol) {
   if (!Array.isArray(items)) return
   const rows = [], ids = new Set(), events = new Set()
   for (const item of items) {
@@ -22,9 +23,10 @@ function rowsOf(items) {
         || typeof workspace !== 'string' || Buffer.byteLength(workspace) > 256
         || ids.has(id) || events.has(event.toLowerCase())) return
     const candidate = item.candidate
-    const reviewable = phase === 'approval' && typeof candidate?.call === 'string'
+    const reviewable = reviewProtocol === 2 && phase === 'approval' && typeof candidate?.call === 'string'
       && candidate.call.length > 0 && candidate.call.length <= 256
-      && typeof candidate.name === 'string' && /^[a-zA-Z0-9_.-]{1,100}$/.test(candidate.name)
+      && typeof candidate.name === 'string' && toolName.test(candidate.name)
+      && typeof candidate.reasonProof === 'string' && /^[0-9a-f]{64}$/.test(candidate.reasonProof)
     rows.push({ id, title, workspace, phase, event, reviewable: reviewable || undefined })
     ids.add(id)
     events.add(event.toLowerCase())
@@ -81,7 +83,7 @@ function petLink(directory, onCommand, onDisconnect) {
             const { request, id } = command
             if (typeof request !== 'string' || !uuid.test(request) || typeof id !== 'string') return stream.destroy()
             if (command.event !== undefined && (typeof command.event !== 'string' || !uuid.test(command.event))) return stream.destroy()
-            onCommand(command)
+            onCommand({ ...command, request: request.toLowerCase(), event: command.event?.toLowerCase() })
           } catch { return stream.destroy() }
           buffer = buffer.subarray(4 + size)
         }
@@ -102,7 +104,11 @@ function petLink(directory, onCommand, onDisconnect) {
   return {
     report(snapshot) {
       // A review result is not a snapshot to replay after reconnection.
-      if (socket && !socket.connecting && !socket.destroyed && socket.writableLength < 256 * 1024) socket.write(frame(snapshot))
+      if (!socket || socket.connecting || socket.destroyed || socket.writableLength >= 256 * 1024) return false
+      const packet = frame(snapshot)
+      if (packet.length - 4 > maxFrame) return false
+      socket.write(packet)
+      return true
     },
     send(snapshot) {
       latest = frame(snapshot)
@@ -127,11 +133,20 @@ export async function apply(ctx) {
   let page, revision, waiting, pending, expire, closed = false
   let sessions = [], reviewProtocol
   const delivered = new Map()
-  const reviews = approvalBridge(ctx, review => link.report({ sessions, review, reviewProtocol }),
+  function report(review) {
+    if (reviewProtocol !== 2) return false
+    const packet = { sessions, review, reviewProtocol }
+    if (Buffer.byteLength(JSON.stringify(packet)) <= maxFrame) return link.report(packet)
+    // A rare full list must not shrink or disappear just because a review arrived.
+    link.report({ sessions, reviewProtocol, review: { request: review.request, summary: { kind: 'manual', reason: '审批摘要超出传输限额' } } })
+    return false
+  }
+  const reviews = approvalBridge(ctx, report,
     notice => !!waiting?.(notice))
   const link = petLink(directory, command => {
     if (!sessions.some(row => row.id === command.id)) return
-    if (command.event !== undefined) { void reviews.handle(command); return }
+    if (command.event !== undefined) { if (reviewProtocol === 2) void reviews.handle(command); return }
+    if (command.signature !== undefined || command.inspectProof !== undefined) return
     pending = { id: command.id, request: command.request, expires: Date.now() + 4000 }
     waiting?.()
   }, () => { reviews.disconnect(); delivered.clear() })
@@ -140,6 +155,8 @@ export async function apply(ctx) {
     clearTimeout(expire)
     pending = undefined
     sessions = []
+    reviewProtocol = undefined
+    reviews.disconnect()
     reviews.update(new Map())
     delivered.clear()
     waiting?.()
@@ -153,16 +170,17 @@ export async function apply(ctx) {
     async fetch(request) {
       const payload = await request.json().catch(() => null)
       if (payload?.claim !== undefined) {
-        if (closed || !page || page !== payload.page || request.signal.aborted || typeof payload.event !== 'string'
+        if (closed || reviewProtocol !== 2 || !page || page !== payload.page || request.signal.aborted || typeof payload.event !== 'string'
             || !uuid.test(payload.event) || typeof payload.claim !== 'string' || !uuid.test(payload.claim)) {
           return new Response(null, { status: 409 })
         }
         const grant = await reviews.claim(payload.event, payload.claim)
-        if (!grant || closed || page !== payload.page || request.signal.aborted) return new Response(null, { status: 409 })
+        if (!grant || closed || reviewProtocol !== 2 || page !== payload.page || request.signal.aborted) return new Response(null, { status: 409 })
         delivered.set(grant.request, grant.expires)
         return Response.json(grant)
       }
-      const rows = rowsOf(payload?.sessions)
+      const nextProtocol = payload?.reviewProtocol === 2 ? 2 : undefined
+      const rows = rowsOf(payload?.sessions, nextProtocol)
       if (!rows || typeof payload.page !== 'string' || !uuid.test(payload.page)
           || !Number.isSafeInteger(payload.revision)) return new Response(null, { status: 400 })
       if (closed || request.signal.aborted || (page === payload.page && revision >= payload.revision)) {
@@ -170,25 +188,27 @@ export async function apply(ctx) {
       }
       if (page !== payload.page) {
         pending = undefined
+      }
+      if (page !== payload.page || reviewProtocol !== nextProtocol) {
         reviews.disconnect()
         delivered.clear()
       }
       page = payload.page
       revision = payload.revision
       sessions = rows
-      reviewProtocol = payload.reviewProtocol === 1 ? 1 : undefined
+      reviewProtocol = nextProtocol
       const candidates = new Map()
       const byId = new Map(payload.sessions.map(item => [item.id, item]))
       for (const { id, event, reviewable } of rows) {
         if (reviewable && reviewProtocol) {
-          const { call, name } = byId.get(id).candidate
-          candidates.set(event.toLowerCase(), { id, call, name })
+          const { call, name, reasonProof } = byId.get(id).candidate
+          candidates.set(event.toLowerCase(), { id, call, name, reasonProof })
         }
       }
       reviews.update(candidates)
       for (const [key, expires] of delivered) if (expires < Date.now()) delivered.delete(key)
       if (delivered.delete(payload.receipt?.request)) {
-        link.report({ sessions, reviewProtocol, review: { request: payload.receipt.request, submitted: payload.receipt.submitted === true } })
+        report({ request: payload.receipt.request, submitted: payload.receipt.submitted === true })
       }
       let receipt
       if (pending && pending.request === payload.receipt?.request) {

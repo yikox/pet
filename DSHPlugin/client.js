@@ -111,6 +111,7 @@ window.__ModuleLoader__.load({
         }
         const current = new Map()
         const rows = []
+        const fingerprints = []
         for (const row of mainSessions(list, names, children, previous)) {
           const id = row.id
           if (archived.has(id)) continue
@@ -147,26 +148,28 @@ window.__ModuleLoader__.load({
           // share the orange badge. Only the last can ever be a review candidate.
           const tool = pending?.kind === 'approval' && pending.sessionId === id && pending.answerable === true
             && typeof pending.answer === 'function' && typeof pending.callId === 'string'
-            && typeof pending.toolName === 'string' ? pending : undefined
-          const same = phase === old?.phase && old.key === pending?.key && old.tool === tool
+            && typeof pending.toolName === 'string' && (pending.reason === undefined || typeof pending.reason === 'string') ? pending : undefined
+          const same = phase === old?.phase && old.key === pending?.key && old.tool === tool && old.reason === tool?.reason
             && (!tool || old.connection === connection)
           const event = same ? old.event : crypto.randomUUID()
+          const presentation = same ? old.presentation : tool && fingerprint(tool, event)
+          if (presentation?.pending) fingerprints.push(presentation.pending)
           // DSH may have read the root before its last child finished. Keep a
           // Pet-only end until the view changes or DSH supplies its own mark.
           const localEnd = phase === 'ended' && !state?.completionUnread ? view : undefined
           const title = label(row.title || '未命名会话', 96)
-          current.set(id, { phase, event, running, hadChildren, localEnd, title, key: pending?.key, tool, connection })
+          current.set(id, { phase, event, running, hadChildren, localEnd, title, key: pending?.key, tool, connection, reason: tool?.reason, presentation })
           const workspace = names.get(id) || row.cwd?.split('/').filter(Boolean).pop() || '未分组'
           const prefix = count ? `${count} 个子智能体${pending ? '运行中' : ''} · ` : ''
           rows.push({ id, phase, event, workspace: label(workspace, 48), title: prefix ? label(prefix + title, 96) : title,
-            // Only the authenticated Host sees these two identifiers, never the prompt or arguments.
-            candidate: tool && { name: tool.toolName, call: tool.callId } })
+            // Bind this exact native prompt without echoing its arguments/reason to the bridge.
+            candidate: presentation?.reasonProof && { name: tool.toolName, call: tool.callId, reasonProof: presentation.reasonProof } })
         }
         for (const id of settling.keys()) {
           if (!current.has(id)) cancelEnd(id)
         }
         previous = current
-        return rows
+        return { rows, fingerprints }
       }
 
       function navigate(command) {
@@ -196,6 +199,7 @@ window.__ModuleLoader__.load({
         const row = ctx.sessions.list.getSnapshot().byId[id]
         let submitted = false
         if (tool && live === tool && item.event === event && item.key === tool.key
+            && item.presentation?.reasonProof && tool.reason === item.reason
             && item.connection === ctx.connection.generation.getSnapshot() && row && row.origin !== 'subagent'
             && !new Set(ctx.workspaces.list.getSnapshot().archivedSessionIds).has(id)
             && tool.sessionId === id && tool.callId === call && tool.toolName === name
@@ -211,6 +215,22 @@ window.__ModuleLoader__.load({
       return { snapshot, navigate, submit, clearEnds }
     }
 
+    function fingerprint(tool, event) {
+      const result = {}
+      if (tool.reason?.length > 128 * 1024 || !crypto.subtle) return result
+      // Publish each presentation once, after hashing has completed or failed.
+      // A timed-out fingerprint stays reminder-only for this presentation.
+      let timer
+      const deadline = new Promise(resolve => { timer = setTimeout(resolve, 100) })
+      result.pending = Promise.race([deadline, Promise.resolve().then(() => {
+        const data = new TextEncoder().encode(JSON.stringify([event, tool.reason ?? null]))
+        return crypto.subtle.digest('SHA-256', data)
+      })]).then(digest => {
+        if (digest) result.reasonProof = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')
+      }).catch(() => {}).finally(() => { clearTimeout(timer); result.pending = undefined })
+      return result
+    }
+
     function label(value, limit) {
       return Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, ' ').trim() || '—')
         .slice(0, limit).join('')
@@ -219,19 +239,27 @@ window.__ModuleLoader__.load({
     function connect(ctx) {
       const model = tracker(ctx, schedule)
       let stopped = false, scheduled = false, submitting = false, revision = 0
-      let active, timer, previousBody, receipt
+      let active, timer, previousBody, receipt, hashing
       const page = crypto.randomUUID()
       // The outstanding POST is also the return path for a click. A state change
       // replaces the wait immediately. No repeated Session reads over the wire.
       async function sync() {
         scheduled = false
-        if (stopped || submitting) return
-        const sessions = model.snapshot()
-        if (!sessions) {
+        if (stopped || submitting || hashing) return
+        const snapshot = model.snapshot()
+        if (!snapshot) {
           active?.abort()
           active = undefined
           return
         }
+        if (snapshot.fingerprints.length) {
+          hashing = true
+          await Promise.all(snapshot.fingerprints)
+          hashing = false
+          schedule()
+          return
+        }
+        const sessions = snapshot.rows
         const body = JSON.stringify({ sessions, receipt })
         if (active && previousBody === body) return
         previousBody = body
@@ -241,7 +269,7 @@ window.__ModuleLoader__.load({
         try {
           const response = await fetch('/api/whale-pet/sync', {
             method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ page, revision: ++revision, sessions, receipt, reviewProtocol: 1 }),
+            body: JSON.stringify({ page, revision: ++revision, sessions, receipt, reviewProtocol: 2 }),
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
           })
           if (!response.ok) throw new Error('Bridge unavailable')

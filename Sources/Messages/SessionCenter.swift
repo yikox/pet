@@ -58,9 +58,10 @@ struct DSHSession: Equatable, Codable {
 struct SessionCommand: Encodable {
     let id: String
     let request: UUID
-    // An ordinary open has none of these fields. An inspection names the
-    // exact event. A one-shot decision additionally carries an expiring proof.
+    // Context inspection and single approval have different signed purposes.
+    // An ordinary open has none of these fields.
     var event: UUID?
+    var inspectProof: String?
     var signature: String?
     var expires: Int64?
 }
@@ -74,6 +75,7 @@ struct SessionSnapshot: Decodable {
     let receipt: Receipt?
     var review: ApprovalReport?
     var reviewProtocol: Int?
+    var supportsScoring: Bool { reviewProtocol == 2 }
 
     var valid: Bool {
         sessions.count <= 256 && Set(sessions.map(\.id)).count == sessions.count
@@ -131,7 +133,7 @@ final class SessionCenter {
         let reconnecting = !connected
         connected = true
         mutedDSH.formIntersection(snapshot.sessions.map(\.event))
-        let ready = snapshot.reviewProtocol == 1 && approvals.send != nil
+        let ready = snapshot.supportsScoring && approvals.send != nil
         let changed = ready != approvalConnected
         approvalConnected = ready
         approvals.receive(snapshot, newConnection: reconnecting || changed)
